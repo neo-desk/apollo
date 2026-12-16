@@ -92,7 +92,7 @@ mod imp {
             } else {
                 MenuEvent::set_event_handler(Some(move |e: MenuEvent| chosen(e.id())));
             }
-            let glyph = icon(include_bytes!("../../../dist/icons/tray/apollo.png"))?;
+            let glyph = icon(include_bytes!("../dist/icons/tray/apollo.png"))?;
             let icon = TrayIconBuilder::new().with_menu(Box::new(menu)).with_tooltip("Apollo");
             // A template icon is tinted by the system to suit a light or dark menu bar.
             #[cfg(target_os = "macos")]

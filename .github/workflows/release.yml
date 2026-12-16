@@ -1,4 +1,4 @@
-# Neo's releases, on two channels.
+# This app's releases, on two channels.
 #
 #   stable   A tag `vX.Y.Z` that matches the workspace version is pushed:
 #            a release of that version, marked as GitHub's latest.
@@ -33,7 +33,7 @@ on:
     paths:
       - .github/workflows/release.yml
       - xtask/**
-      - crates/neo-desktop/src/update.rs
+      - Cargo.toml
 
 permissions:
   contents: read
