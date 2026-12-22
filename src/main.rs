@@ -2436,19 +2436,19 @@ fn read_folders() -> Result<(), String> {
 /// Each value of `b` that differs from the last, starting from `first`,
 /// looked at once each occurrence of `when` has committed, in a
 /// transaction of its own.
-fn changes<T: Clone + PartialEq + 'static>(first: T, b: &Behavior<T>, when: &Happens<()>) -> Happens<T> {
+fn changes<T: Clone + PartialEq + 'static>(keep: &mut Vec<Listener>, first: T, b: &Behavior<T>, when: &Happens<()>) -> Happens<T> {
     let out = Sink::new();
     let event = out.event();
     let last = RefCell::new(first);
     let b = b.clone();
-    when.listen(move |()| {
+    keep.push(when.listen(move |()| {
         let now = b.sample();
         if *last.borrow() != now {
             *last.borrow_mut() = now.clone();
             out.send(now);
         }
     })
-    .forever();
+    );
     event
 }
 
@@ -2456,11 +2456,11 @@ fn changes<T: Clone + PartialEq + 'static>(first: T, b: &Behavior<T>, when: &Hap
 /// its own started at each `Some`, and stopped at `None`, as a
 /// subscription that comes and goes is. Timed by the driver as
 /// [`Happens::every`] is.
-fn every_while(asked: &Happens<Option<Duration>>) -> Happens<()> {
+fn every_while(keep: &mut Vec<Listener>, asked: &Happens<Option<Duration>>) -> Happens<()> {
     let out = Sink::new();
     let event = out.event();
     let slot: Rc<RefCell<Option<(Happens<()>, Listener)>>> = Rc::default();
-    asked
+    keep.push(asked
         .listen(move |period| {
             let Some(period) = period else {
                 slot.borrow_mut().take();
@@ -2472,7 +2472,7 @@ fn every_while(asked: &Happens<Option<Duration>>) -> Happens<()> {
             let fired = timer.listen(move |()| out.send(()));
             *slot.borrow_mut() = Some((timer, fired));
         })
-        .forever();
+        );
     event
 }
 
@@ -2485,6 +2485,8 @@ struct NeoApollo {
 /// What a running Apollo shows, for tests to look at.
 #[cfg_attr(not(test), allow(dead_code))]
 struct Running {
+    /// The network's listeners, which go when the app does.
+    _keep: Vec<Listener>,
     apollo: Mut<Apollo>,
     shared: Shared<Msg>,
 }
@@ -2513,6 +2515,8 @@ impl Reactive for NeoApollo {
     type Handle = Running;
 
     fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
+        // The network's listeners, kept for as long as the app runs.
+        let mut keep: Vec<Listener> = vec![];
         let shared = shared(&io, self.desktop);
         // What was said before it ran is not news.
         self.apollo.told.borrow_mut().clear();
@@ -2525,13 +2529,13 @@ impl Reactive for NeoApollo {
         let polled = shared.poll.delay();
         {
             let (control, back) = (shared.control.clone(), back.clone());
-            polled
+            keep.push(polled
                 .listen(move |()| {
                     if let Some(failure) = control.with(|c| c.take_failure()) {
                         back.send(Msg::CommandFailed(failure));
                     }
                 })
-                .forever();
+                );
         }
 
         // Looking over the computer, and locking the memory left unused,
@@ -2564,7 +2568,8 @@ impl Reactive for NeoApollo {
                 None => Ok(Settings::read(&f)),
             });
             let back = back.clone();
-            changes(Ok(first), &read, &polled.merge(&io.started.map(|_| ()))).listen(move |r| back.send(Msg::FromFile(r))).forever();
+            let kept = changes(&mut keep, Ok(first), &read, &polled.merge(&io.started.map(|_| ()))).listen(move |r| back.send(Msg::FromFile(r)));
+            keep.push(kept);
         }
 
         // The folders are read again by themselves every hour from when
@@ -2573,19 +2578,21 @@ impl Reactive for NeoApollo {
         {
             let back = back.clone();
             let reads_in = apollo.map(|a| a.reads_in());
-            every_while(&changes(None, &reads_in, &any)).listen(move |()| back.send(Msg::Read)).forever();
+            let asked = changes(&mut keep, None, &reads_in, &any);
+            let kept = every_while(&mut keep, &asked).listen(move |()| back.send(Msg::Read));
+            keep.push(kept);
         }
 
         // What happened, said for `neo watch` and the hooks.
         let told = Sink::<(&'static str, Value)>::new();
         {
             let (a, told) = (apollo.clone(), told.clone());
-            any.listen(move |()| {
+            keep.push(any.listen(move |()| {
                 for t in a.with(|a| a.told.borrow_mut().drain(..).collect::<Vec<_>>()) {
                     told.send(t);
                 }
             })
-            .forever();
+            );
         }
         for name in ["asked", "unlocked", "locked", "answered", "read-done", "folder-added"] {
             shared.emit(&told.event().filter(move |(n, _)| *n == name), name, |(_, fields)| fields);
@@ -2601,7 +2608,7 @@ impl Reactive for NeoApollo {
         out.should_exit = apollo.map(|a| a.should_exit());
         out.on_key = shared.on_key(|_| None);
         shared.dress(&mut out, &io, Msg::Desktop);
-        (out, Running { apollo, shared })
+        (out, Running { _keep: keep, apollo, shared })
     }
 }
 
@@ -2796,6 +2803,8 @@ mod tests {
 
     impl DerefMut for Running {
         fn deref_mut(&mut self) -> &mut Apollo {
+            // The view is built again, as after any change made from outside.
+            let _ = self.0.app_mut();
             // Sound for the same reason, and `&mut self` excludes every other borrow.
             unsafe { self.0.app().handle().apollo.get_mut_unguarded() }
         }
