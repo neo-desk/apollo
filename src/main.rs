@@ -12,6 +12,7 @@
 //!     cargo run -p neo-apollo -- --ask "…"      ask it, in the Apollo that is running or a new one
 //!     cargo run -p neo-apollo -- --snapshot target/snapshots
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -20,7 +21,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use neo::prelude::*;
-use neo::{Image, KeyEvent, Point, Rect, Size};
+use neo::{Image, Point, Rect, Size};
 use neo_apollo_core::assistant::{self, Answer};
 use neo_apollo_core::index::{self, Progress};
 use neo_apollo_core::key;
@@ -28,10 +29,15 @@ use neo_apollo_core::model::{Model, Ollama, Role, Turn};
 use neo_apollo_core::settings::{Folder, Settings};
 use neo_apollo_core::store::{Hit, Kind, Memory, Stats, Store, Word};
 use neo_apollo_core::warden::{self, Warning};
+use neo::frp::{Behavior, Listener, Mut, Sink};
+use neo::frp::Event as Happens;
+use neo::{Inputs, Outputs, Reactive};
 use neo_desktop::control::{Args, Commands, Control};
+use neo_desktop::live::{Known, Live};
+use neo_desktop::reactive::Shared;
 use neo_desktop::ui::{nav_item, notice, section, setting, split};
 use neo_desktop::{Desktop, DesktopMsg};
-use serde_json::json;
+use serde_json::{Value, json};
 
 mod agents;
 mod cloud;
@@ -159,14 +165,11 @@ enum Reading {
 type Check = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
 struct Apollo {
-    desktop: Desktop,
-    /// Its commands, and the keys, rules and hooks of the settings files.
-    control: Control<Msg>,
     settings: Settings,
-    /// Where settings are kept. Tests and snapshots keep none.
+    /// Where settings are kept, and read again from as they change, with
+    /// this computer's `[when.*]` blocks and the rules laid over them.
+    /// Tests and snapshots keep none.
     settings_file: Option<PathBuf>,
-    /// When that file was last seen written, for taking up a change made to it by hand.
-    settings_stamp: Option<std::time::SystemTime>,
     page: Page,
     proxy: Option<Proxy<Msg>>,
     model: Arc<dyn Model>,
@@ -283,6 +286,9 @@ struct Apollo {
     /// Says whether it is. Tests say so themselves.
     short_of_memory: fn() -> bool,
     trouble: Option<String>,
+    /// What happened, for `neo watch` and the hooks, said once the message
+    /// that made it happen has been handled.
+    told: RefCell<Vec<(&'static str, Value)>>,
 }
 
 #[derive(Clone, Debug)]
@@ -291,7 +297,10 @@ enum Msg {
     /// Something done on the Agents page.
     Agents(agents::AgentMsg),
     Desktop(DesktopMsg),
-    Poll,
+    /// A command a key or a hook named that there is none of, and why.
+    CommandFailed(String),
+    /// The settings file, read again: what it says now, or what is wrong with it.
+    FromFile(Result<Settings, String>),
 
     /// What was found of the model, and the length of its embeddings.
     Ready(Engine, usize),
@@ -579,7 +588,6 @@ impl Apollo {
         app.remote_draft = app.settings.remote.clone();
         app.settings_file = Some(Settings::file());
         app.agents = agents::Agents::new(Some(neo_apollo_core::flow::Workflow::folder()));
-        app.settings_stamp = neo_desktop::config::modified(&Settings::file());
         app.server = Some(server);
         app.short_of_memory = neo_apollo_core::pressure::short_of_memory;
         app.tell = tell_neoshell;
@@ -591,11 +599,8 @@ impl Apollo {
     fn with(model: Arc<dyn Model>, db: PathBuf, key: Option<[u8; 32]>, check: Check) -> Self {
         let dims = if key.is_some() { model.dims().unwrap_or(0) } else { 0 };
         Self {
-            desktop: Desktop::load(),
-            control: Control::new(commands()),
             settings: Settings { folders: vec![], ..Settings::default() },
             settings_file: None,
-            settings_stamp: None,
             page: Page::Ask,
             proxy: None,
             model,
@@ -659,6 +664,7 @@ impl Apollo {
             asking_reset: false,
             short_of_memory: || false,
             trouble: None,
+            told: RefCell::new(vec![]),
         }
     }
 
@@ -789,25 +795,19 @@ impl Apollo {
         {
             self.trouble = Some(format!("Couldn't save Apollo's settings: {e}"));
         }
-        self.settings_stamp = self.settings_file.as_deref().and_then(neo_desktop::config::modified);
     }
 
-    /// Takes up settings changed in the file by hand, as if they had been
-    /// changed here.
-    fn follow_settings(&mut self) {
-        let Some(path) = self.settings_file.clone() else { return };
-        let stamp = neo_desktop::config::modified(&path);
-        if stamp == self.settings_stamp {
-            return;
-        }
-        self.settings_stamp = stamp;
-        let file = neo_desktop::config::File::open(path);
+    /// Takes up settings changed in the file by hand, or by this
+    /// computer's blocks and the rules, as if they had been changed here.
+    fn follow_settings(&mut self, read: Result<Settings, String>) {
         // With a mistake in it, things stay as they are until it is put right.
-        if let Some(problem) = file.problem() {
-            self.trouble = Some(problem);
-            return;
-        }
-        let next = Settings::read(&file);
+        let next = match read {
+            Ok(next) => next,
+            Err(problem) => {
+                self.trouble = Some(problem);
+                return;
+            }
+        };
         if next != self.settings {
             let s = &self.settings;
             let models = (&next.chat_model, &next.vision_model, &next.embed_model, &next.server, &next.remote, next.chat_remote, next.vision_remote, next.embed_remote) != (&s.chat_model, &s.vision_model, &s.embed_model, &s.server, &s.remote, s.chat_remote, s.vision_remote, s.embed_remote);
@@ -965,7 +965,7 @@ impl Apollo {
         let earlier: Vec<Turn> = self.talk.iter().map(|s| Turn::new(s.role, s.text.clone())).collect();
         self.talk.push(Said { role: Role::User, text: question.clone(), recalled: vec![], listed: vec![] });
         self.talk.push(Said { role: Role::Assistant, text: String::new(), recalled: vec![], listed: vec![] });
-        self.control.emit("asked", json!({ "question": question }));
+        self.say("asked", json!({ "question": question }));
         self.draft.clear();
         self.said += 1;
         self.answering = true;
@@ -1032,7 +1032,7 @@ impl Apollo {
         match opened {
             Ok(store) => {
                 self.store = Some(store);
-                self.control.emit("unlocked", json!({}));
+                self.say("unlocked", json!({}));
                 self.show();
             }
             Err(e) if e.starts_with(neo_apollo_core::store::OTHER_MODEL) => self.stale = Some(e),
@@ -1042,7 +1042,7 @@ impl Apollo {
 
     fn lock(&mut self) {
         if self.store.take().is_some() {
-            self.control.emit("locked", json!({}));
+            self.say("locked", json!({}));
         }
         (self.shown, self.cloud, self.graph, self.stats, self.asked) = (Shown::default(), Rc::default(), Rc::default(), Stats::default(), None);
         self.trail.clear();
@@ -1319,8 +1319,9 @@ impl Apollo {
     }
 }
 
-impl App for Apollo {
-    type Message = Msg;
+/// What the network reads of Apollo, and what it does when the app starts
+/// and ends.
+impl Apollo {
 
     fn title(&self) -> String {
         match self.page {
@@ -1330,14 +1331,6 @@ impl App for Apollo {
             Page::Activity => "Activity · Apollo".into(),
             Page::Agents => "Agents · Apollo".into(),
         }
-    }
-
-    fn window(&self) -> WindowSettings {
-        WindowSettings { size: Size::new(1080.0, 720.0), min_size: Some(Size::new(760.0, 480.0)), app_id: Some("org.neo.Apollo".into()), ..Default::default() }
-    }
-
-    fn app_menu(&self) -> Vec<MenuEntry<Msg>> {
-        self.desktop.app_menu(Msg::Desktop)
     }
 
     fn window_state(&self) -> WindowState {
@@ -1350,17 +1343,8 @@ impl App for Apollo {
         self.settings.background.then_some(Msg::Hide)
     }
 
-    /// Its icon in the Dock, clicked while it waits out of sight, brings the window back.
-    fn on_reopen(&self) -> Option<Msg> {
-        Some(Msg::Show)
-    }
-
     fn should_exit(&self) -> bool {
         self.quit
-    }
-
-    fn theme(&self, system: Scheme) -> Theme {
-        self.desktop.theme(system)
     }
 
     fn menus(&self) -> Vec<Menu<Msg>> {
@@ -1384,9 +1368,6 @@ impl App for Apollo {
     }
 
     fn start(&mut self, proxy: Proxy<Msg>) {
-        // Tests do not take the socket of an Apollo that may be running.
-        let to_app = proxy.clone();
-        self.control.start_with(Arc::new(move |m| to_app.send(m)), !cfg!(test));
         // Tests do their work in place, where what comes of it can be looked at.
         if !cfg!(test) {
             self.proxy = Some(proxy);
@@ -1422,22 +1403,15 @@ impl App for Apollo {
         }
     }
 
-    fn on_key(&self, k: &KeyEvent) -> Option<Msg> {
-        self.control.on_key(k, None)
+    /// How long until the folders are read again by themselves, while they
+    /// can be: an hour, or two minutes while short of memory.
+    fn reads_in(&self) -> Option<Duration> {
+        (self.ready == Engine::Ready && !self.reading && self.settings.read_automatically).then_some(if self.held { RETRY_EVERY } else { READ_EVERY })
     }
 
-    fn subscriptions(&self) -> Vec<Subscription<Msg>> {
-        let mut subs = vec![Desktop::subscription(Msg::Poll)];
-        if self.settings.warn {
-            subs.push(Subscription::every(WATCH_EVERY, Msg::Watch));
-        }
-        if self.store.is_some() && self.settings.stay_unlocked > 0 {
-            subs.push(Subscription::every(Duration::from_secs(20), Msg::Tick));
-        }
-        if self.ready == Engine::Ready && !self.reading && self.settings.read_automatically {
-            subs.push(Subscription::every(if self.held { RETRY_EVERY } else { READ_EVERY }, Msg::Read));
-        }
-        subs
+    /// Says that `name` happened, once the message being handled is done.
+    fn say(&self, name: &'static str, fields: Value) {
+        self.told.borrow_mut().push((name, fields));
     }
 
     fn on_exit(&mut self) {
@@ -1448,10 +1422,6 @@ impl App for Apollo {
         if !cfg!(test) {
             self.model.rest_all();
         }
-    }
-
-    fn view(&self) -> Element<Msg> {
-        self.whole_view()
     }
 
     fn update(&mut self, m: Msg) {
@@ -1493,18 +1463,11 @@ impl Apollo {
     fn apply(&mut self, m: Msg) {
         match m {
             Msg::Page(page) => self.page = page,
-            Msg::Desktop(m) => {
-                self.desktop.update(m);
-            }
-            Msg::Poll => {
-                self.desktop.poll();
-                self.control.poll();
-                // A key or a hook that named a command there is none of.
-                if let Some(failure) = self.control.take_failure() {
-                    self.trouble = Some(failure);
-                }
-                self.follow_settings();
-            }
+            // The desktop's own, which `Shared` keeps.
+            Msg::Desktop(_) => {}
+            // A key or a hook that named a command there is none of.
+            Msg::CommandFailed(failure) => self.trouble = Some(failure),
+            Msg::FromFile(read) => self.follow_settings(read),
             Msg::Agents(m) => {
                 // A run to start is started here, where the model and the memory are.
                 if let Some(run) = self.agents.update(m) {
@@ -1583,7 +1546,8 @@ impl Apollo {
                         // Pictures of the photos and videos it drew on, to show beneath it.
                         let files = if self.store.is_some() { assistant::sources(&a.listed, &a.recalled).into_iter().filter(|m| matches!(m.kind, Kind::Photo | Kind::Video)).filter_map(|m| m.source.clone()).take(TILES).collect() } else { vec![] };
                         (last.text, last.recalled, last.listed) = (a.text, a.recalled, a.listed);
-                        self.control.emit("answered", json!({ "question": question, "answer": last.text }));
+                        let answer = json!({ "question": question, "answer": last.text });
+                        self.say("answered", answer);
                         self.picture(files);
                     }
                     Err(e) => {
@@ -1801,7 +1765,7 @@ impl Apollo {
                 if let Some(why) = p.trouble.take_if(|t| t.starts_with(neo_apollo_core::store::OTHER_MODEL)) {
                     self.stale = Some(why);
                 }
-                self.control.emit("read-done", json!({ "read": p.read, "listed": p.listed, "failed": p.failed, "forgotten": p.forgotten }));
+                self.say("read-done", json!({ "read": p.read, "listed": p.listed, "failed": p.failed, "forgotten": p.forgotten }));
                 self.progress = p;
                 self.show();
                 // Whatever changed while that was going on.
@@ -1866,7 +1830,7 @@ impl Apollo {
             Msg::AddFolder => {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Add a Folder for Apollo to Read").pick_folder() {
                     if !self.settings.folders.iter().any(|f| f.path == dir) {
-                        self.control.emit("folder-added", json!({ "path": dir.display().to_string() }));
+                        self.say("folder-added", json!({ "path": dir.display().to_string() }));
                         self.settings.folders.push(Folder { path: dir, on: true });
                         self.save_settings();
                         self.watch();
@@ -1906,9 +1870,9 @@ impl Apollo {
     }
 
     /// The window's content, with whatever is over it.
+    /// The window's content, which the settings panel goes over.
     fn whole_view(&self) -> Element<Msg> {
-        let content = if self.asking_reset { self.reset_sheet() } else { self.content() };
-        self.desktop.with_settings(content, "Apollo Settings", Msg::Desktop, vec![])
+        if self.asking_reset { self.reset_sheet() } else { self.content() }
     }
 }
 
@@ -2469,6 +2433,185 @@ fn read_folders() -> Result<(), String> {
     Ok(())
 }
 
+/// Each value of `b` that differs from the last, starting from `first`,
+/// looked at once each occurrence of `when` has committed, in a
+/// transaction of its own.
+fn changes<T: Clone + PartialEq + 'static>(keep: &mut Vec<Listener>, first: T, b: &Behavior<T>, when: &Happens<()>) -> Happens<T> {
+    let out = Sink::new();
+    let event = out.event();
+    let last = RefCell::new(first);
+    let b = b.clone();
+    keep.push(when.listen(move |()| {
+        let now = b.sample();
+        if *last.borrow() != now {
+            *last.borrow_mut() = now.clone();
+            out.send(now);
+        }
+    })
+    );
+    event
+}
+
+/// An occurrence every so often, as the last of `asked` says: a timer of
+/// its own started at each `Some`, and stopped at `None`, as a
+/// subscription that comes and goes is. Timed by the driver as
+/// [`Happens::every`] is.
+fn every_while(keep: &mut Vec<Listener>, asked: &Happens<Option<Duration>>) -> Happens<()> {
+    let out = Sink::new();
+    let event = out.event();
+    let slot: Rc<RefCell<Option<(Happens<()>, Listener)>>> = Rc::default();
+    keep.push(asked
+        .listen(move |period| {
+            let Some(period) = period else {
+                slot.borrow_mut().take();
+                return;
+            };
+            // A timer of its own, which the driver starts now.
+            let timer = Happens::every(period);
+            let out = out.clone();
+            let fired = timer.listen(move |()| out.send(()));
+            *slot.borrow_mut() = Some((timer, fired));
+        })
+        );
+    event
+}
+
+/// Apollo, as it starts.
+struct NeoApollo {
+    desktop: Desktop,
+    apollo: Apollo,
+}
+
+/// What a running Apollo shows, for tests to look at.
+#[cfg_attr(not(test), allow(dead_code))]
+struct Running {
+    /// The network's listeners, which go when the app does.
+    _keep: Vec<Listener>,
+    apollo: Mut<Apollo>,
+    shared: Shared<Msg>,
+}
+
+/// The desktop and the control, as [`Shared::with`] wires them, except
+/// that tests do not take the socket of an Apollo that may be running.
+fn shared(io: &Inputs<Msg>, desktop: Desktop) -> Shared<Msg> {
+    let poll = Happens::every(neo_desktop::reactive::POLL);
+    let desktop = Mut::new(desktop);
+    desktop.on(&io.ui.filter_map(|m| if let Msg::Desktop(d) = m { Some(d) } else { None }), |d, m| {
+        d.update(m);
+        true
+    });
+    desktop.on(&poll, |d, ()| d.poll());
+    let control = Mut::new(Control::new(commands()));
+    control.on(&io.started, |c, proxy| {
+        c.start_with(Arc::new(move |m| proxy.send(m)), !cfg!(test));
+        false
+    });
+    control.on(&poll, |c, ()| c.poll());
+    Shared { desktop, control, poll }
+}
+
+impl Reactive for NeoApollo {
+    type Message = Msg;
+    type Handle = Running;
+
+    fn build(self, io: Inputs<Msg>) -> (Outputs<Msg>, Running) {
+        // The network's listeners, kept for as long as the app runs.
+        let mut keep: Vec<Listener> = vec![];
+        let shared = shared(&io, self.desktop);
+        // What was said before it ran is not news.
+        self.apollo.told.borrow_mut().clear();
+        let (first, file) = (self.apollo.settings.clone(), self.apollo.settings_file.clone());
+        let apollo = Mut::new(self.apollo);
+        // What the timers, the settings and the control send back.
+        let back = Sink::<Msg>::new();
+        // The poll after the one the files were looked at on, once what was
+        // read has been taken in.
+        let polled = shared.poll.delay();
+        {
+            let (control, back) = (shared.control.clone(), back.clone());
+            keep.push(polled
+                .listen(move |()| {
+                    if let Some(failure) = control.with(|c| c.take_failure()) {
+                        back.send(Msg::CommandFailed(failure));
+                    }
+                })
+                );
+        }
+
+        // Looking over the computer, and locking the memory left unused,
+        // each on a timer of its own while it is wanted.
+        let watch = Happens::every(WATCH_EVERY).gate(&apollo.map(|a| a.settings.warn)).map(|()| Msg::Watch);
+        let tick = Happens::every(Duration::from_secs(20)).gate(&apollo.map(|a| a.store.is_some() && a.settings.stay_unlocked > 0)).map(|()| Msg::Tick);
+        let close = io.close_requested.snapshot(&apollo.map(|a| a.on_close()), |(), m| m).filter_map(|m| m);
+        let msgs = io.ui.merge(&back.event()).merge(&watch).merge(&tick).merge(&close).merge(&io.reopened.map(|()| Msg::Show));
+        apollo.on(&msgs, |a, m| {
+            a.update(m);
+            true
+        });
+        apollo.on(&io.started, |a, proxy| {
+            a.start(proxy);
+            true
+        });
+        apollo.on(&io.exiting, |a, ()| {
+            a.on_exit();
+            false
+        });
+        let any = msgs.map(|_| ()).merge(&io.started.map(|_| ()));
+
+        // The settings file, read again as it changes, with this
+        // computer's blocks and the rules laid over it; first when Apollo
+        // starts, in case they say otherwise than the file alone.
+        if let Some(path) = file {
+            let live = Live::at(neo_desktop::config::desktop_path(), path, &shared.poll);
+            let read = live.file(&Behavior::constant(Known::new())).map(|f| match f.problem() {
+                Some(problem) => Err(problem),
+                None => Ok(Settings::read(&f)),
+            });
+            let back = back.clone();
+            let kept = changes(&mut keep, Ok(first), &read, &polled.merge(&io.started.map(|_| ()))).listen(move |r| back.send(Msg::FromFile(r)));
+            keep.push(kept);
+        }
+
+        // The folders are read again by themselves every hour from when
+        // they last came to be readable (from when Apollo starts, at
+        // first), as long as they still are.
+        {
+            let back = back.clone();
+            let reads_in = apollo.map(|a| a.reads_in());
+            let asked = changes(&mut keep, None, &reads_in, &any);
+            let kept = every_while(&mut keep, &asked).listen(move |()| back.send(Msg::Read));
+            keep.push(kept);
+        }
+
+        // What happened, said for `neo watch` and the hooks.
+        let told = Sink::<(&'static str, Value)>::new();
+        {
+            let (a, told) = (apollo.clone(), told.clone());
+            keep.push(any.listen(move |()| {
+                for t in a.with(|a| a.told.borrow_mut().drain(..).collect::<Vec<_>>()) {
+                    told.send(t);
+                }
+            })
+            );
+        }
+        for name in ["asked", "unlocked", "locked", "answered", "read-done", "folder-added"] {
+            shared.emit(&told.event().filter(move |(n, _)| *n == name), name, |(_, fields)| fields);
+        }
+
+        let mut out = Outputs::new(shared.with_settings(&apollo.map(|a| a.whole_view()), "Apollo Settings", Msg::Desktop));
+        out.title = apollo.map(|a| a.title());
+        out.menus = apollo.map(|a| a.menus());
+        out.window = WindowSettings { size: Size::new(1080.0, 720.0), min_size: Some(Size::new(760.0, 480.0)), app_id: Some("org.neo.Apollo".into()), ..Default::default() };
+        out.window_state = apollo.map(|a| a.window_state());
+        // Set to stay ready, closing the window only puts it out of sight.
+        out.keep_open = apollo.map(|a| a.on_close().is_some());
+        out.should_exit = apollo.map(|a| a.should_exit());
+        out.on_key = shared.on_key(|_| None);
+        shared.dress(&mut out, &io, Msg::Desktop);
+        (out, Running { _keep: keep, apollo, shared })
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(i) = args.iter().position(|a| a == "--snapshot") {
@@ -2502,7 +2645,7 @@ fn main() {
     app.given = question.clone().zip(facts).map(|(q, f)| (q.trim().to_owned(), f));
     app.waiting_question = question.clone();
     app.draft = question.unwrap_or_default();
-    if let Err(e) = neo::run(app) {
+    if let Err(e) = neo::run_reactive(NeoApollo { desktop: Desktop::load(), apollo: app }) {
         eprintln!("neo-apollo: {e}");
         std::process::exit(1);
     }
@@ -2559,7 +2702,6 @@ fn sample(name: &str, filed: bool) -> (Apollo, PathBuf) {
 }
 
 fn snapshots(dir: PathBuf) {
-    use neo::testing::Harness;
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
     type Shot<'a> = (&'a str, neo_desktop::SchemePref, &'a dyn Fn(&mut Apollo));
     let shots: [Shot; 8] = [
@@ -2610,7 +2752,8 @@ fn snapshots(dir: PathBuf) {
     ];
     for (name, scheme, set) in shots {
         let (mut app, scratch) = sample(name, true);
-        app.desktop.appearance.scheme = scheme;
+        let mut desktop = Desktop::load();
+        desktop.appearance.scheme = scheme;
         set(&mut app);
         // The sample's files are not there to take pictures from: stand-ins, each its own colours.
         let listed: Vec<PathBuf> = app.shown.items.iter().filter(|(m, _)| matches!(m.kind, Kind::Photo | Kind::Video)).filter_map(|(m, _)| m.source.clone()).collect();
@@ -2619,7 +2762,7 @@ fn snapshots(dir: PathBuf) {
             let rgba = (0..w * h).flat_map(|i| [(40 + n as u32 * 53 + i % w) as u8, (90 + i / w * 2) as u8, (200 - n as u32 * 37 % 160) as u8, 255]).collect();
             app.thumbs.insert(path, Some(Image::new(w, h, rgba)));
         }
-        let mut h = Harness::new(app, Size::new(1080.0, 720.0)).expect("GPU");
+        let mut h = neo::testing::reactive(NeoApollo { desktop, apollo: app }, Size::new(1080.0, 720.0)).expect("GPU");
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
@@ -2631,8 +2774,8 @@ fn snapshots(dir: PathBuf) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use neo::testing::Harness;
     use neo::{Key, Modifiers, Point};
+    use std::ops::{Deref, DerefMut};
 
     const WINDOW: Size = Size::new(1080.0, 720.0);
 
@@ -2643,9 +2786,88 @@ mod tests {
         }
     }
 
-    fn app(name: &str) -> (Apollo, Scratch) {
+    /// Apollo running in the reactive harness: read and changed as the
+    /// Apollo it holds, which messages sent through the network change.
+    struct Running(neo::testing::ReactiveHarness<NeoApollo>);
+
+    impl Deref for Running {
+        type Target = Apollo;
+
+        fn deref(&self) -> &Apollo {
+            // Sound as `Driver::app` is: every transaction runs from a
+            // `&mut self` method of the harness, and none can while this
+            // borrow of it lives.
+            unsafe { self.0.app().handle().apollo.get_unguarded() }
+        }
+    }
+
+    impl DerefMut for Running {
+        fn deref_mut(&mut self) -> &mut Apollo {
+            // The view is built again, as after any change made from outside.
+            let _ = self.0.app_mut();
+            // Sound for the same reason, and `&mut self` excludes every other borrow.
+            unsafe { self.0.app().handle().apollo.get_mut_unguarded() }
+        }
+    }
+
+    impl Running {
+        /// Sends `m` through the network, as a widget would.
+        fn update(&mut self, m: Msg) {
+            self.0.app_mut().send(m);
+        }
+
+        fn app(&self) -> &Apollo {
+            self
+        }
+
+        fn app_mut(&mut self) -> &mut Self {
+            self
+        }
+
+        fn render(&mut self, scale: f32) -> Vec<u8> {
+            self.0.render(scale)
+        }
+
+        fn click(&mut self, p: Point) {
+            self.0.click(p);
+        }
+
+        fn move_to(&mut self, p: Point) {
+            self.0.move_to(p);
+        }
+
+        fn cursor(&self) -> neo::CursorIcon {
+            self.0.cursor()
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.0.type_text(text);
+        }
+
+        fn key(&mut self, key: Key, modifiers: Modifiers) {
+            self.0.key(key, modifiers);
+        }
+
+        fn reopen(&mut self) {
+            self.0.reopen();
+        }
+
+        fn save_png(&mut self, path: impl AsRef<Path>, scale: f32) -> std::io::Result<()> {
+            self.0.save_png(path, scale)
+        }
+
+        fn window_state(&self) -> WindowState {
+            self.0.window_state()
+        }
+    }
+
+    fn running(app: Apollo) -> Running {
+        Running(neo::testing::reactive(NeoApollo { desktop: Desktop::load(), apollo: app }, WINDOW).expect("a GPU adapter is required for these tests"))
+    }
+
+    fn app(name: &str) -> (Running, Scratch) {
         let (app, dir) = sample(name, false);
-        (app, Scratch(dir))
+        (running(app), Scratch(dir))
     }
 
     fn titles(a: &Apollo) -> Vec<&str> {
@@ -2672,7 +2894,7 @@ mod tests {
         a.update(Msg::Clear);
 
         a.check = Arc::new(|_| Ok(()));
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.render(1.0);
         // The Unlock button, under the words in the middle of the page.
         let before = h.app().store.is_some();
@@ -2765,7 +2987,7 @@ mod tests {
         assert!(a.thumbs.keys().all(|p| !p.to_string_lossy().ends_with(".md")), "documents have none to make");
         a.update(Msg::Kind(Some(Kind::Photo)));
         assert!(a.thumbs.len() <= asked);
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         let px = h.render(1.0);
         // The first row's picture, at the left of the list, is the red of the file.
         let red = (0..px.len() / 4).filter(|i| px[i * 4] > 200 && px[i * 4 + 1] < 60 && px[i * 4 + 2] < 60).count();
@@ -2781,7 +3003,7 @@ mod tests {
         let (mut a, _scratch) = app("click");
         a.update(Msg::Page(Page::Memory));
         a.update(Msg::Unlock);
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.render(1.0);
         // Somewhere in the cloud's middle there is a word under the pointer.
         let left = neo_desktop::ui::SIDEBAR_W + 30.0;
@@ -2845,7 +3067,7 @@ mod tests {
         // A picked word again goes back to it.
         a.update(Msg::Word("beach".into()));
         assert_eq!((a.trail.clone(), a.shown.heading.as_str()), (vec!["dog".to_owned(), "beach".to_owned()], "About “beach”"));
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.render(1.0);
         // The two picked words sit side by side; clicking the first goes back to it.
         let (left, wide) = (neo_desktop::ui::SIDEBAR_W + 28.0, WINDOW.w - neo_desktop::ui::SIDEBAR_W - 12.0 - 56.0);
@@ -2898,7 +3120,7 @@ mod tests {
         assert_eq!(a.talk.len(), said);
         a.update(Msg::NewTalk);
         assert!(a.talk.is_empty());
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.render(1.0);
         h.type_text("What dog?");
         h.key(Key::Enter, Modifiers::default());
@@ -2940,11 +3162,11 @@ mod tests {
         a.update(Msg::Hide);
         assert!(!a.window_state().visible && !a.should_exit());
         // A click on its Dock icon brings the window back, as a question does.
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         assert!(!h.window_state().visible);
         h.reopen();
         assert!(h.window_state().visible, "shown again");
-        let mut a = std::mem::replace(h.app_mut(), sample("background-swap", false).0);
+        let mut a = h;
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("neo-apollo-app-background-swap-{}", std::process::id())));
         a.update(Msg::Hide);
         // Locked, a question brings up the login check once, and is answered from the memory.
@@ -3079,7 +3301,7 @@ mod tests {
         a.update(Msg::RemoveFolder(7));
         let saved = Settings::load_from(&file);
         assert!(saved.folders.is_empty() && !saved.remember_conversations);
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.app_mut().update(Msg::Page(Page::Sources));
         h.render(1.0);
     }
@@ -3094,11 +3316,11 @@ mod tests {
             a.update(Msg::Suggest("Hello".into()));
             a.update(Msg::Read);
             assert!(a.talk.is_empty() && !a.reading && a.draft == "Hello", "nothing is asked of a model that is not there");
-            let mut h = Harness::new(a, WINDOW).unwrap();
+            let mut h = a;
             h.render(1.0);
             h.app_mut().update(Msg::Page(Page::Sources));
             h.render(1.0);
-            (a, _) = (std::mem::replace(h.app_mut(), sample("model-swap", false).0), ());
+            (a, _) = (h, ());
             a.update(Msg::Page(Page::Ask));
         }
         // Once it is there, the folders are read straight away.
@@ -3116,7 +3338,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("neo-apollo-probe-{}", std::process::id()));
         let model = Arc::new(Ollama::from_settings(&Settings::default()));
         model.start().unwrap();
-        let mut a = Apollo::with(model, dir.join("memory.db"), Some([9; 32]), Arc::new(|_| Ok(())));
+        let mut a = running(Apollo::with(model, dir.join("memory.db"), Some([9; 32]), Arc::new(|_| Ok(()))));
         a.settings.folders = vec![Folder { path: folder, on: true }];
         a.settings.remember_conversations = false;
         // Not on a computer that is short of memory.
@@ -3132,11 +3354,11 @@ mod tests {
         }
         println!("cloud: {:?}", a.cloud.iter().map(|w| (w.word.as_str(), w.count, &w.also)).collect::<Vec<_>>());
         let shots = std::env::var("NEO_SNAPSHOT_DIR").ok().map(PathBuf::from);
-        let shoot = |a: Apollo, name: &str| -> Apollo {
+        let shoot = |a: Running, name: &str| -> Running {
             let Some(dir) = &shots else { return a };
-            let mut h = Harness::new(a, WINDOW).unwrap();
+            let mut h = a;
             h.save_png(dir.join(format!("{name}.png")), 1.0).unwrap();
-            std::mem::replace(h.app_mut(), sample("probe-swap", false).0)
+            h
         };
         a = shoot(a, "probe-cloud");
         if let Some(word) = a.cloud.first().map(|w| w.word.clone()) {
@@ -3213,11 +3435,11 @@ mod tests {
         a.update(Msg::ChooseModel(1, Rect::new(700.0, 400.0, 230.0, 32.0)));
         assert_eq!(a.choosing, Some((1, Point::new(700.0, 436.0))), "the menu hangs under its control");
         assert_eq!(a.model_menu(1).len(), 4, "the two that can see, a line, and another by name");
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.app_mut().update(Msg::Page(Page::Sources));
         h.render(1.0);
         h.key(Key::Escape, Modifiers::default());
-        let mut a = std::mem::replace(h.app_mut(), sample("models-menu", false).0);
+        let mut a = h;
         assert_eq!(a.choosing, None, "Escape closes it");
         // Picked from the menu, a model is put to use at once.
         a.update(Msg::ChooseModel(1, Rect::new(700.0, 400.0, 230.0, 32.0)));
@@ -3274,11 +3496,11 @@ mod tests {
         // Asked first; cancelled, nothing is lost.
         a.update(Msg::AskReset);
         assert!(a.asking_reset);
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.app_mut().update(Msg::Page(Page::Sources));
         h.render(1.0);
         h.key(Key::Escape, Modifiers::default());
-        let mut a = std::mem::replace(h.app_mut(), sample("models-swap", false).0);
+        let mut a = h;
         assert!(!a.asking_reset && a.stale.is_some() && a.db.is_file());
         // Agreed to, the memory is begun afresh with the new model and read into.
         a.update(Msg::AskReset);
@@ -3342,7 +3564,7 @@ mod tests {
         assert_eq!((a.stats.light, a.progress.read), (0, 1));
         // The page that tells of all this is reached from the status in the corner, and draws locked or not.
         assert_eq!(a.status(), "Up to date");
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.render(1.0);
         h.click(Point::new(80.0, WINDOW.h - 34.0));
         assert_eq!((h.app().page, h.title().as_str()), (Page::Activity, "Activity · Apollo"));
@@ -3382,10 +3604,10 @@ mod tests {
         a.update(Msg::Unlock);
         assert!(a.store.as_ref().unwrap().recent(1, Some(Kind::Document)).unwrap()[0].text.contains("[a GitHub token, left out]"));
         // The page shows them; turned off, nothing more is said or looked for.
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.app_mut().update(Msg::Page(Page::Activity));
         h.render(1.0);
-        let mut a = std::mem::replace(h.app_mut(), sample("warn-swap", false).0);
+        let mut a = h;
         a.settings_file = Some(scratch.0.join("settings"));
         a.update(Msg::WarnMe(false));
         a.update(Msg::Warned(warden::disk_warnings(1 << 20, 460 << 30)));
@@ -3431,7 +3653,7 @@ mod tests {
         a.update(Msg::PickModel(HEARS, "turbo".into(), false));
         assert_eq!((a.choosing, a.settings.hear_model.as_str(), Settings::load_from(&scratch.0.join("settings")).hear_model.as_str(), neo_apollo_core::hear::listener().id), (None, "turbo", "turbo", "turbo"));
         neo_apollo_core::hear::use_listener(before.id);
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.app_mut().update(Msg::Page(Page::Sources));
         h.render(1.0);
     }
@@ -3457,7 +3679,7 @@ mod tests {
         // It opens on a workflow to begin from: a question, workers, a summing-up, an answer.
         assert_eq!((a.agents.open.nodes.len(), a.agents.open.edges.len(), a.agents.kept.len(), a.agents.changed), (4, 4, 0, false));
         // A node is chosen, given a model of its own and new instructions, and another is added and joined in.
-        let say = |a: &mut Apollo, m: AgentMsg| a.update(Msg::Agents(m));
+        let say = |a: &mut Running, m: AgentMsg| a.update(Msg::Agents(m));
         say(&mut a, AgentMsg::Graph(FlowEvent::Chose(Some(3))));
         say(&mut a, AgentMsg::ChooseModel(Rect::new(400.0, 400.0, 160.0, 30.0)));
         say(&mut a, AgentMsg::Model("large".into()));
@@ -3500,7 +3722,7 @@ mod tests {
         assert!(a.agents.made[&memory].text.starts_with("1. "), "{}", a.agents.made[&memory].text);
 
         // The page draws: with a node chosen and its work shown, with the list of models open, and running.
-        let mut h = Harness::new(a, WINDOW).unwrap();
+        let mut h = a;
         h.render(1.0);
         h.app_mut().update(Msg::Agents(AgentMsg::Graph(FlowEvent::Chose(Some(2)))));
         h.app_mut().update(Msg::Agents(AgentMsg::ChooseModel(Rect::new(400.0, 400.0, 160.0, 30.0))));
@@ -3508,7 +3730,7 @@ mod tests {
         h.key(Key::Escape, Modifiers::default());
         h.app_mut().agents.running = true;
         h.render(1.0);
-        let mut a = std::mem::replace(h.app_mut(), sample("agents-spare", false).0);
+        let mut a = h;
         a.agents.running = false;
         // A node taken out takes its joins and its work with it; what is left cannot run, and says so.
         say(&mut a, AgentMsg::Graph(FlowEvent::Chose(Some(4))));
@@ -3553,5 +3775,72 @@ mod tests {
         let (mut a, _scratch) = app("search-for");
         a.update(Msg::SearchFor("dog".into()));
         assert_eq!((a.page, a.query.as_str()), (Page::Memory, "dog"));
+    }
+
+    #[test]
+    fn what_apollo_does_is_heard_as_events() {
+        let (mut a, _scratch) = app("events");
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.0.app().handle().shared.control.with(|c| c.watch(tx));
+        a.update(Msg::Unlock);
+        a.update(Msg::Lock);
+        let said: Vec<_> = rx.try_iter().collect();
+        let at = |name: &str| said.iter().position(|e| e.contains(&format!("\"apollo.{name}\"")));
+        assert!(at("unlocked").is_some() && at("locked") > at("unlocked"), "{said:?}");
+    }
+
+    #[test]
+    fn the_folders_are_read_again_every_hour_from_when_they_could_be() {
+        let (mut a, _scratch) = app("wait");
+        let (tx, rx) = std::sync::mpsc::channel();
+        a.0.app().handle().shared.control.with(|c| c.watch(tx));
+        // Ready and set to read by itself: a timer of an hour, begun when Apollo started.
+        let hourly = || neo::frp::timers().into_iter().filter(|(_, p)| *p == READ_EVERY).map(|(id, _)| id).collect::<Vec<_>>();
+        let timer = hourly();
+        assert_eq!(timer.len(), 1, "one timer, of an hour");
+        let reads = || rx.try_iter().filter(|e| e.contains("apollo.read-done")).count();
+        neo::frp::fire_timer(timer[0]);
+        assert_eq!(reads(), 1, "each hour the folders are read");
+        neo::frp::fire_timer(timer[0]);
+        assert_eq!(reads(), 1, "and again the next");
+        // Short of memory, it tries again sooner.
+        a.update(Msg::Held);
+        assert!(neo::frp::timers().iter().any(|(_, p)| *p == RETRY_EVERY));
+        // Set not to read by itself, the timer stops.
+        a.update(Msg::ReadAutomatically(false));
+        for (id, _) in neo::frp::timers().into_iter().filter(|(_, p)| *p == READ_EVERY || *p == RETRY_EVERY) {
+            neo::frp::fire_timer(id);
+        }
+        assert_eq!(reads(), 0);
+        assert!(hourly().is_empty() && !neo::frp::timers().iter().any(|(_, p)| *p == RETRY_EVERY));
+    }
+
+    #[test]
+    fn the_settings_file_is_followed_with_this_computers_blocks_laid_over_it() {
+        let (mut first, dir) = sample("file", false);
+        let _scratch = Scratch(dir.clone());
+        let file = dir.join("neo-apollo.toml");
+        first.settings.save_to(&file).unwrap();
+        let host = neo_desktop::control::shape::Machine::this().host;
+        let mut text = std::fs::read_to_string(&file).unwrap();
+        text.push_str(&format!("\n[when.host.\"{host}\"]\nstay-unlocked-minutes = 5\n"));
+        std::fs::write(&file, &text).unwrap();
+        first.settings_file = Some(file.clone());
+        assert_eq!(first.settings.stay_unlocked, 15);
+        // This computer's block is taken up as Apollo starts.
+        let mut a = running(first);
+        assert_eq!(a.settings.stay_unlocked, 5);
+        assert!(a.settings.warn);
+        // A change made by hand is taken up at the next look at the files after it.
+        std::thread::sleep(Duration::from_millis(20));
+        std::fs::write(&file, text.replace("warnings = true", "warnings = false")).unwrap();
+        for _ in 0..10 {
+            if !a.settings.warn {
+                break;
+            }
+            a.0.advance(Duration::from_millis(400));
+        }
+        assert!(!a.settings.warn, "taken up from the file");
+        assert_eq!(a.settings.stay_unlocked, 5, "and the block still holds");
     }
 }
