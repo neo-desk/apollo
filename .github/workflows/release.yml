@@ -127,12 +127,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The oldest Ubuntu still supported, so the programs run on the
-          # most Linux systems: each needs a glibc at least as new.
+          # Not the oldest Ubuntu, as the other apps have it: ONNX Runtime,
+          # which looks at pictures, is only ready-made for a glibc of 2.38
+          # or newer. So Apollo needs Ubuntu 24.04, Debian 13 or the like.
           - platform: linux-x86_64
-            os: ubuntu-22.04
+            os: ubuntu-24.04
           - platform: linux-aarch64
-            os: ubuntu-22.04-arm
+            os: ubuntu-24.04-arm
           - platform: windows-x86_64
             os: windows-latest
     runs-on: ${{ matrix.os }}
@@ -163,6 +164,9 @@ jobs:
         run: |
           vcpkg install openssl:x64-windows-static-md
           "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md" >> $env:GITHUB_ENV
+          # In place of the one the crate would build, as it does for
+          # someone building Apollo on a computer with none.
+          "OPENSSL_NO_VENDOR=1" >> $env:GITHUB_ENV
           "RUSTFLAGS=-C link-arg=crypt32.lib -C link-arg=ws2_32.lib -C link-arg=advapi32.lib -C link-arg=user32.lib" >> $env:GITHUB_ENV
 
       - name: Build and pack
