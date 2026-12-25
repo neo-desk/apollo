@@ -1,0 +1,13 @@
+[package]
+name = "neo-sight"
+description = "Telling pictures and faces apart by what is in them, for Apollo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Runs the models. It brings ONNX Runtime with it, built for this system.
+# (Its usual features but for copying libraries beside the program, which
+# needs a folder that Cargo no longer makes, and nothing here uses.)
+ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "ndarray", "tracing", "download-binaries", "tls-native", "api-27"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
