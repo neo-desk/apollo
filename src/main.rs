@@ -1856,6 +1856,9 @@ impl Apollo {
 
     fn update(&mut self, m: Msg) {
         self.apply(m);
+        // A restart, from NeoToolbox, the settings or after an update,
+        // waits for what it would cut short or lose.
+        neo_desktop::update::hold_restart(self.restart_hold().as_deref());
         // The icon goes into the menu bar once the event loop is running,
         // which the first message shows, and its menu is kept in step.
         if !self.tray_tried && self.proxy.is_some() {
@@ -1873,6 +1876,27 @@ impl Apollo {
 }
 
 impl Apollo {
+    /// What a restart waits for, if anything, as it reads after "restarts
+    /// once": work under way that it would cut short (a reading stopped
+    /// starts again only an hour later, or when asked if Apollo does not
+    /// read by itself), and a workflow with changes not saved.
+    fn restart_hold(&self) -> Option<String> {
+        let waits = [
+            (self.agents.changed, "your workflow is saved"),
+            (self.agents.running, "the workflow has run"),
+            (self.answering, "the answer is finished"),
+            (matches!(self.ready, Engine::Pulling { .. }), "the models are downloaded"),
+            (self.hearing.is_some(), "the speech model is downloaded"),
+            (self.reading, "the folders are read"),
+        ];
+        let waits: Vec<&str> = waits.into_iter().filter(|(on, _)| *on).map(|(_, why)| why).collect();
+        match waits.split_last() {
+            None => None,
+            Some((last, [])) => Some((*last).to_owned()),
+            Some((last, rest)) => Some(format!("{} and {last}", rest.join(", "))),
+        }
+    }
+
     fn tray_now(&self) -> TrayState {
         TrayState { status: self.status(), unlocked: self.store.is_some(), can_read: self.ready == Engine::Ready && !self.reading }
     }
@@ -4416,6 +4440,35 @@ mod tests {
         for info in c.commands().filter(|i| i.args.is_empty()) {
             assert!(c.resolve(&neo_desktop::control::Invocation::new(&info.name)).is_ok(), "{} did not resolve", info.name);
         }
+    }
+
+    /// NeoToolbox's Restart button runs this.
+    #[test]
+    fn can_be_restarted_from_neo_toolbox() {
+        assert!(commands().commands().any(|c| c.name == "apollo.updates.restart"));
+    }
+
+    /// A restart waits for what it would cut short or lose, said as it
+    /// reads after "restarts once"; with nothing under way, it goes ahead.
+    #[test]
+    fn a_restart_waits_for_work_under_way_and_a_workflow_not_saved() {
+        let (mut a, dir) = sample("restart-hold", false);
+        let _scratch = Scratch(dir);
+        assert_eq!(a.restart_hold(), None, "nothing under way");
+        a.answering = true;
+        assert_eq!(a.restart_hold().as_deref(), Some("the answer is finished"));
+        a.reading = true;
+        assert_eq!(a.restart_hold().as_deref(), Some("the answer is finished and the folders are read"));
+        a.answering = false;
+        a.agents.changed = true;
+        a.agents.running = true;
+        assert_eq!(a.restart_hold().as_deref(), Some("your workflow is saved, the workflow has run and the folders are read"));
+        (a.reading, a.agents.changed, a.agents.running) = (false, false, false);
+        a.ready = Engine::Pulling { model: "gemma3:4b".into(), status: "pulling".into(), done: 1, total: 2 };
+        a.hearing = Some((1, 2));
+        assert_eq!(a.restart_hold().as_deref(), Some("the models are downloaded and the speech model is downloaded"));
+        (a.ready, a.hearing) = (Engine::Ready, None);
+        assert_eq!(a.restart_hold(), None, "all done");
     }
 
     #[test]
