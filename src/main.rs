@@ -35,7 +35,7 @@ use neo_apollo_core::warden::{self, Warning};
 use neo::frp::{Behavior, Listener, Mut, Sink};
 use neo::frp::Event as Happens;
 use neo::{Inputs, Outputs, Reactive};
-use neo_desktop::control::{Args, Commands, Control};
+use neo_desktop::control::{Args, Commands, Control, Effect, Reply};
 use neo_desktop::live::{Known, Live};
 use neo_desktop::reactive::Shared;
 use neo_desktop::ui::{nav_item, notice, section, setting, split};
@@ -536,6 +536,9 @@ struct Apollo {
     /// A question from outside the window (the search bar, the command
     /// line) that is waiting for the model to be ready or free.
     waiting_question: Option<String>,
+    /// Those waiting for the answer to a question, by the question:
+    /// `apollo.answer`.
+    answer_to: Vec<(String, Reply)>,
     /// What came with a question from outside, for it to be answered from:
     /// the question it came with, and the facts.
     given: Option<(String, String)>,
@@ -561,6 +564,11 @@ struct Apollo {
 
 #[derive(Clone, Debug)]
 enum Msg {
+    /// `apollo.answer`: ask this, and answer through the reply once the
+    /// model has.
+    AnswerTo(String, Reply),
+    /// `apollo.conversation`, answered with the conversation so far.
+    Conversation(Reply),
     Page(Page),
     /// Something done on the Agents page.
     Agents(agents::AgentMsg),
@@ -696,34 +704,64 @@ enum Msg {
 /// `--ask` come in on a socket of their own, as before.
 fn commands() -> Commands<Msg> {
     Commands::new("neo-apollo", "apollo")
-        .with("ask", "TEXT", "Asks Apollo TEXT, as a question from the search bar is asked.", |a| Ok(Msg::Ask(a.text(0)?)))
+        .with("ask", "text: text", "Asks Apollo TEXT, as a question from the search bar is asked.", |a| Ok(Msg::Ask(a.text(0)?)))
+        .effect(Effect::Change)
+        // Asked and waited for: the answer, once the model has given it. It
+        // may wait for the model to be ready, or for the login that unlocks
+        // the memory, hence the long wait.
+        .query("answer", "question: text", "text", "Asks Apollo QUESTION, as apollo.ask does, and answers with what it says.", |a, reply| Ok(Msg::AnswerTo(a.text(0)?, reply)))
+        .effect(Effect::Change)
+        .timeout(std::time::Duration::from_secs(600))
         .add("stop", "Stops the answer being given.", || Msg::StopAnswer)
+        .effect(Effect::Change)
+        .query("conversation", "", "list {role: user|assistant, text: text}", "The conversation so far, the first first: what was asked, and what was answered.", |_, reply| Ok(Msg::Conversation(reply)))
+        .effect(Effect::Read)
         .add("new-conversation", "Starts a new conversation.", || Msg::NewTalk)
-        .with("page", "ask|memory|sources|activity|agents", "Goes to that page.", |a| Ok(Msg::Page(page_named(&a.text(0)?)?)))
+        .effect(Effect::Change)
+        .with("page", "page: ask|memory|sources|activity|agents", "Goes to that page.", |a| Ok(Msg::Page(page_named(&a.text(0)?)?)))
+        .effect(Effect::Change)
         .add("show", "Brings the window back into sight.", || Msg::Tray(TrayAction::Open))
+        .effect(Effect::Change)
         .add("hide", "Puts the window out of sight, with Apollo still running.", || Msg::Hide)
+        .effect(Effect::Change)
         .add("quit", "Quits Apollo.", || Msg::Quit)
+        .effect(Effect::Outward)
         .add("unlock", "Asks for the login to unlock the memory.", || Msg::Unlock)
+        .effect(Effect::Change)
         .add("lock", "Locks the memory.", || Msg::Lock)
-        .with("search", "TEXT", "Searches the unlocked memory for TEXT, by meaning, on the Memory page.", |a| Ok(Msg::SearchFor(a.text(0)?)))
-        .with("kind", "photo|video|document|conversation|note|folder|audio|all", "Lists only memories of that kind on the Memory page, or every kind.", |a| Ok(Msg::Kind(kind_named(&a.text(0)?)?)))
+        .effect(Effect::Change)
+        .with("search", "text: text", "Searches the unlocked memory for TEXT, by meaning, on the Memory page.", |a| Ok(Msg::SearchFor(a.text(0)?)))
+        .effect(Effect::Change)
+        .with("kind", "kind: photo|video|document|conversation|note|folder|audio|all", "Lists only memories of that kind on the Memory page, or every kind.", |a| Ok(Msg::Kind(kind_named(&a.text(0)?)?)))
+        .effect(Effect::Change)
         .add("clear", "Clears the search and the words picked on the Memory page.", || Msg::Clear)
+        .effect(Effect::Change)
         .add("back", "Steps back through the words picked.", || Msg::Back)
+        .effect(Effect::Change)
         .add("forward", "Steps forward again through the words picked.", || Msg::Forward)
+        .effect(Effect::Change)
         .add("read", "Reads the folders now, for what is new, changed or gone.", || Msg::Read)
+        .effect(Effect::Change)
         .add("read.stop", "Stops the reading under way.", || Msg::StopReading)
+        .effect(Effect::Change)
         .add("add-folder", "Asks for a folder to add to those Apollo reads.", || Msg::AddFolder)
-        .with("read-automatically", "true|false", "Reads the folders by itself, as they change, or only when asked.", |a| Ok(Msg::ReadAutomatically(a.flag(0)?)))
-        .with("remember-conversations", "true|false", "Keeps what is asked and answered in the memory, or not.", |a| Ok(Msg::RememberTalk(a.flag(0)?)))
-        .with("background", "true|false", "Keeps Apollo ready, out of sight, when the window is closed, or quits with it.", |a| Ok(Msg::Background(a.flag(0)?)))
-        .with("warn", "true|false", "Warns of the computer running short of memory or disk, or not.", |a| Ok(Msg::WarnMe(a.flag(0)?)))
-        .with("stay-unlocked", "MINUTES", "How long the memory stays unlocked unused; 0 for until Apollo quits.", |a| Ok(Msg::StayUnlocked(Args::number(a, 0)?.max(0.0) as u32)))
-        .event("asked", "question", "A question was put to the model.")
-        .event("answered", "question, answer", "The model answered a question.")
+        .effect(Effect::Change)
+        .with("read-automatically", "on: bool", "Reads the folders by itself, as they change, or only when asked.", |a| Ok(Msg::ReadAutomatically(a.flag(0)?)))
+        .effect(Effect::Change)
+        .with("remember-conversations", "on: bool", "Keeps what is asked and answered in the memory, or not.", |a| Ok(Msg::RememberTalk(a.flag(0)?)))
+        .effect(Effect::Change)
+        .with("background", "on: bool", "Keeps Apollo ready, out of sight, when the window is closed, or quits with it.", |a| Ok(Msg::Background(a.flag(0)?)))
+        .effect(Effect::Change)
+        .with("warn", "on: bool", "Warns of the computer running short of memory or disk, or not.", |a| Ok(Msg::WarnMe(a.flag(0)?)))
+        .effect(Effect::Change)
+        .with("stay-unlocked", "minutes: integer", "How long the memory stays unlocked unused; 0 for until Apollo quits.", |a| Ok(Msg::StayUnlocked(Args::number(a, 0)?.max(0.0) as u32)))
+        .effect(Effect::Change)
+        .event("asked", "question: text", "A question was put to the model.")
+        .event("answered", "question: text, answer: text", "The model answered a question.")
         .event("unlocked", "", "The memory was unlocked.")
         .event("locked", "", "The memory was locked.")
-        .event("read-done", "read, listed, failed, forgotten", "A reading of the folders ended, with how many files were read, only listed, could not be, and were forgotten.")
-        .event("folder-added", "path", "A folder was added to those Apollo reads.")
+        .event("read-done", "read: integer, listed: integer, failed: integer, forgotten: integer", "A reading of the folders ended, with how many files were read, only listed, could not be, and were forgotten.")
+        .event("folder-added", "path: path", "A folder was added to those Apollo reads.")
         .desktop(Msg::Desktop)
 }
 
@@ -959,6 +997,7 @@ impl Apollo {
             looked_over: None,
             tell: |_| false,
             waiting_question: None,
+            answer_to: vec![],
             given: None,
             pending: vec![],
             hearing: None,
@@ -1976,6 +2015,14 @@ impl Apollo {
                 self.given = Some((question.trim().to_owned(), facts));
                 self.update(Msg::Ask(question));
             }
+            Msg::AnswerTo(question, reply) => {
+                self.answer_to.push((question.trim().to_owned(), reply));
+                self.update(Msg::Ask(question));
+            }
+            Msg::Conversation(reply) => {
+                let said = self.talk.iter().filter(|s| !(s.role == Role::Assistant && s.text.is_empty())).map(|s| json!({ "role": if s.role == Role::User { "user" } else { "assistant" }, "text": s.text }));
+                reply.send(json!(said.collect::<Vec<_>>()));
+            }
             Msg::Ask(question) => {
                 self.in_sight = true;
                 self.page = Page::Ask;
@@ -2006,11 +2053,26 @@ impl Apollo {
                         // Pictures of the photos and videos it drew on, to show beneath it.
                         let files = if self.store.is_some() { assistant::sources(&a.listed, &a.recalled).into_iter().filter(|m| matches!(m.kind, Kind::Photo | Kind::Video)).filter_map(|m| m.source.clone()).take(TILES).collect() } else { vec![] };
                         (last.text, last.recalled, last.listed) = (a.text, a.recalled, a.listed);
+                        let text = last.text.clone();
                         let answer = json!({ "question": question, "answer": last.text });
                         self.say("answered", answer);
+                        self.answer_to.retain(|(asked, reply)| {
+                            let this = *asked == question;
+                            if this {
+                                reply.send(json!(text));
+                            }
+                            !this
+                        });
                         self.picture(files);
                     }
                     Err(e) => {
+                        self.answer_to.retain(|(asked, reply)| {
+                            let this = *asked == question;
+                            if this {
+                                reply.fail(e.clone());
+                            }
+                            !this
+                        });
                         // What could not be answered is put back to be asked again.
                         self.talk.pop();
                         if let Some(asked) = self.talk.pop() {
@@ -4477,13 +4539,72 @@ mod tests {
         let c = commands();
         let run = |name: &str, args: Vec<serde_json::Value>| c.resolve(&Invocation { name: name.into(), args });
         assert!(matches!(run("apollo.ask", vec![json!("where is my passport?")]), Ok(Msg::Ask(q)) if q == "where is my passport?"));
-        assert!(matches!(run("apollo.page", vec![json!("Memory")]), Ok(Msg::Page(Page::Memory))));
-        assert!(run("apollo.page", vec![json!("kitchen")]).unwrap_err().contains("no page"));
+        assert!(matches!(run("apollo.page", vec![json!("memory")]), Ok(Msg::Page(Page::Memory))));
+        assert!(run("apollo.page", vec![json!("kitchen")]).unwrap_err().contains("should be one of ask, memory, sources, activity or agents"));
         assert!(matches!(run("apollo.kind", vec![json!("photo")]), Ok(Msg::Kind(Some(Kind::Photo)))));
         assert!(matches!(run("apollo.kind", vec![json!("all")]), Ok(Msg::Kind(None))));
         assert!(matches!(run("apollo.stay-unlocked", vec![json!(15)]), Ok(Msg::StayUnlocked(15))));
         assert!(matches!(run("apollo.background", vec![json!("off")]), Ok(Msg::Background(false))));
         assert!(run("apollo.ask", vec![]).unwrap_err().contains("needs text"));
+    }
+
+    #[test]
+    fn a_typed_command_refuses_a_bad_argument_and_says_why() {
+        use neo_desktop::control::Invocation;
+        let c = commands();
+        let run = |name: &str, args: Vec<serde_json::Value>| c.resolve(&Invocation { name: name.into(), args }).err();
+        assert_eq!(run("apollo.stay-unlocked", vec![json!("soon")]).as_deref(), Some("apollo.stay-unlocked's argument 1 (minutes) should be a whole number, not “soon” (apollo.stay-unlocked MINUTES)"));
+        assert!(run("apollo.kind", vec![json!("song")]).unwrap().contains("(kind)"));
+        assert!(run("apollo.warn", vec![json!("perhaps")]).unwrap().contains("(on)"));
+        assert!(run("apollo.answer", vec![]).unwrap().contains("needs text as its argument 1 (question)"));
+        for info in c.commands() {
+            assert!(info.effect.is_some() && info.params.is_some(), "{} is typed and says its effect", info.name);
+        }
+        assert_eq!(c.info("apollo.answer").map(|i| i.timeout), Some(std::time::Duration::from_secs(600)), "the model and the login can take a while");
+    }
+
+    /// Asks Apollo `name`, and gives the message to send and the answer to wait for.
+    fn asking(a: &Running, name: &str, args: Vec<serde_json::Value>) -> (Msg, neo_desktop::control::Answer) {
+        let (m, answer) = a.0.app().handle().shared.control.with(|c| c.commands().resolve_asking(&neo_desktop::control::Invocation { name: name.into(), args })).unwrap();
+        (m, answer.unwrap())
+    }
+
+    #[test]
+    fn a_question_asked_and_waited_for_is_answered_with_what_apollo_says() {
+        let (mut a, _scratch) = app("answer");
+        let (m, answer) = asking(&a, "apollo.answer", vec![json!("What dog?")]);
+        a.update(m);
+        // The model answers on its own time; here, at once if it has not yet.
+        if a.answering {
+            a.update(Msg::Answered(Ok(Answer { text: "A spaniel.".into(), recalled: vec![], listed: vec![] })));
+        }
+        let said = a.talk[1].text.clone();
+        assert!(!said.is_empty() && a.talk[0].text == "What dog?", "asked as apollo.ask asks it");
+        assert_eq!(answer.wait(), Ok(json!(said)));
+        assert!(a.answer_to.is_empty(), "nobody waits any more");
+        // Not answered, the reason is the answer.
+        a.answering = true;
+        a.talk.push(Said { role: Role::User, text: "And the cat?".into(), recalled: vec![], listed: vec![] });
+        a.talk.push(Said { role: Role::Assistant, text: String::new(), recalled: vec![], listed: vec![] });
+        let (m, answer) = asking(&a, "apollo.answer", vec![json!("And the cat?")]);
+        a.update(m);
+        a.update(Msg::Answered(Err("The model stopped.".into())));
+        assert_eq!(answer.wait(), Err("The model stopped.".into()));
+    }
+
+    #[test]
+    fn the_conversation_so_far_is_answered() {
+        let (mut a, _scratch) = app("conversation");
+        let (m, answer) = asking(&a, "apollo.conversation", vec![]);
+        a.update(m);
+        assert_eq!(answer.wait(), Ok(json!([])));
+        a.answering = true;
+        a.talk.push(Said { role: Role::User, text: "What dog?".into(), recalled: vec![], listed: vec![] });
+        a.talk.push(Said { role: Role::Assistant, text: String::new(), recalled: vec![], listed: vec![] });
+        a.update(Msg::Answered(Ok(Answer { text: "A spaniel.".into(), recalled: vec![], listed: vec![] })));
+        let (m, answer) = asking(&a, "apollo.conversation", vec![]);
+        a.update(m);
+        assert_eq!(answer.wait(), Ok(json!([{ "role": "user", "text": "What dog?" }, { "role": "assistant", "text": "A spaniel." }])));
     }
 
     #[test]
