@@ -53,6 +53,10 @@ pub struct Settings {
     /// How long the memory stays unlocked after it was last used, in
     /// minutes. Nothing, to stay unlocked until Apollo quits.
     pub stay_unlocked: u32,
+    /// Whether the memory, once unlocked, stays so until it is locked by
+    /// hand: through Apollo quitting and starting again, with no check.
+    /// What says so is kept in the keychain beside the key, not here.
+    pub keep_unlocked: bool,
 }
 
 /// The drives built into this computer, by their roots: `C:\` and the
@@ -98,6 +102,7 @@ impl Default for Settings {
             background: true,
             // Asked once, when it starts, and not again until it is quit.
             stay_unlocked: 0,
+            keep_unlocked: false,
         }
     }
 }
@@ -156,6 +161,7 @@ impl Settings {
         file.set(&["warnings"], self.warn);
         file.set(&["background"], self.background);
         file.set(&["stay-unlocked-minutes"], i64::from(self.stay_unlocked));
+        file.set(&["keep-unlocked"], self.keep_unlocked);
         file.set(&["models", "chat"], self.chat_model.as_str());
         file.set(&["models", "vision"], self.vision_model.as_str());
         file.set(&["models", "embed"], self.embed_model.as_str());
@@ -192,6 +198,7 @@ impl Settings {
         s.warn = file.flag(&["warnings"]).unwrap_or(s.warn);
         s.background = file.flag(&["background"]).unwrap_or(s.background);
         s.stay_unlocked = file.number(&["stay-unlocked-minutes"]).map_or(s.stay_unlocked, |n| n.clamp(0.0, 100_000.0) as u32);
+        s.keep_unlocked = file.flag(&["keep-unlocked"]).unwrap_or(s.keep_unlocked);
         if file.has(&["folders"]) || file.has(&["folders-off"]) {
             s.folders.clear();
             for (key, on) in [("folders", true), ("folders-off", false)] {
@@ -292,6 +299,7 @@ mod tests {
             warn: false,
             background: false,
             stay_unlocked: 60,
+            keep_unlocked: false,
         };
         assert_eq!(Settings::decode(&s.encode()), s);
         assert_eq!(s.roots(), [PathBuf::from("/a b/c")]);
@@ -302,6 +310,10 @@ mod tests {
         // By hand: a few lines are enough, and the rest keep their defaults.
         let few = Settings::decode("folders = [\"/music\"]\nstay-unlocked-minutes = 5\n[models]\nchat = \"qwen3:4b\"\n[servers]\nlocal = \"http://box:1/\"\n");
         assert_eq!((few.roots(), few.stay_unlocked, few.chat_model.as_str(), few.server.as_str(), few.vision_model == d.vision_model), (vec![PathBuf::from("/music")], 5, "qwen3:4b", "http://box:1", true));
+        // Kept unlocked until it is locked: said in a line, and kept.
+        let kept = Settings::decode("keep-unlocked = true\n");
+        assert!(kept.keep_unlocked && !d.keep_unlocked);
+        assert!(Settings::decode(&kept.encode()).keep_unlocked);
         // What was kept before is read as it was.
         assert_eq!(
             Settings::legacy(

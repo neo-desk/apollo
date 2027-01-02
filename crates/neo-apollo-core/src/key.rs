@@ -11,8 +11,9 @@
 /// What the key is filed under.
 #[cfg_attr(windows, allow(dead_code))]
 const SERVICE: &str = "org.neo.Apollo";
-#[cfg_attr(windows, allow(dead_code))]
 const ACCOUNT: &str = "memory";
+/// What says the memory was unlocked and is to stay so, filed beside it.
+const GRANT: &str = "unlocked";
 
 #[cfg_attr(windows, allow(dead_code))]
 fn hex(key: &[u8; 32]) -> String {
@@ -39,14 +40,14 @@ fn fresh() -> Result<[u8; 32], String> {
 
 /// The database's key: read from where it is kept, or made and put there.
 pub fn database_key() -> Result<[u8; 32], String> {
-    if let Some(key) = imp::read()? {
+    if let Some(key) = imp::read(ACCOUNT)? {
         return Ok(key);
     }
     let key = fresh()?;
-    imp::write(&key)?;
+    imp::write(ACCOUNT, &key)?;
     // Read back, so that a key that was not kept is found out now and not
     // after a database has been made that nothing can open.
-    match imp::read()? {
+    match imp::read(ACCOUNT)? {
         Some(kept) if kept == key => Ok(key),
         _ => Err("The key to Apollo's memory could not be kept.".into()),
     }
@@ -58,22 +59,62 @@ pub fn authenticate(reason: &str) -> Result<(), String> {
     imp::authenticate(reason)
 }
 
+/// Brings the check that is waiting to the front, where the system may
+/// have put it behind another window. Only Windows does that; elsewhere
+/// there is nothing to do.
+pub fn bring_check_forward() {
+    imp::bring_check_forward();
+}
+
+/// What is kept to say that the memory is to stay unlocked: not the key,
+/// and good for this key alone, so that one copied from another computer,
+/// or left from a key made again, says nothing.
+fn grant_for(key: &[u8; 32]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"org.neo.Apollo stays unlocked\0");
+    hash.update(key);
+    hash.finalize().into()
+}
+
+/// Notes, beside the key in the keychain, that the memory was unlocked
+/// and is to stay so, through Apollo quitting and starting again, until
+/// [`forget_unlocked`].
+pub fn remember_unlocked(key: &[u8; 32]) -> Result<(), String> {
+    imp::write(GRANT, &grant_for(key))
+}
+
+/// Whether the memory was unlocked and is to stay so, for this key.
+pub fn remembered_unlocked(key: &[u8; 32]) -> bool {
+    matches!(imp::read(GRANT), Ok(Some(grant)) if grant == grant_for(key))
+}
+
+/// Takes away the note that the memory is to stay unlocked.
+pub fn forget_unlocked() {
+    imp::remove(GRANT);
+}
+
 /// A key kept in a file only its owner can read: for systems with no
 /// keychain to ask.
 #[cfg_attr(any(target_os = "macos", windows), allow(dead_code))]
 mod file {
     use super::*;
 
-    pub fn path() -> std::path::PathBuf {
-        crate::dir().join("key")
+    /// The file for what is filed under `account`: the key's is `key`.
+    pub fn path(account: &str) -> std::path::PathBuf {
+        crate::dir().join(if account == ACCOUNT { "key" } else { account })
     }
 
-    pub fn read() -> Result<Option<[u8; 32]>, String> {
-        Ok(std::fs::read_to_string(path()).ok().and_then(|t| unhex(&t)))
+    pub fn read(account: &str) -> Result<Option<[u8; 32]>, String> {
+        Ok(std::fs::read_to_string(path(account)).ok().and_then(|t| unhex(&t)))
     }
 
-    pub fn write(key: &[u8; 32]) -> Result<(), String> {
-        let path = path();
+    pub fn remove(account: &str) {
+        let _ = std::fs::remove_file(path(account));
+    }
+
+    pub fn write(account: &str, key: &[u8; 32]) -> Result<(), String> {
+        let path = path(account);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -94,20 +135,28 @@ mod imp {
     /// The login keychain, through the system's own tool. Any app of the
     /// user's may read the item, so that a rebuilt Apollo is not stopped
     /// and asked for the login password every time it starts.
-    pub fn read() -> Result<Option<[u8; 32]>, String> {
-        let out = neo_desktop::command("/usr/bin/security").args(["find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"]).stdin(Stdio::null()).output().map_err(|e| format!("Couldn't ask the keychain: {e}"))?;
+    pub fn read(account: &str) -> Result<Option<[u8; 32]>, String> {
+        let out = neo_desktop::command("/usr/bin/security").args(["find-generic-password", "-s", SERVICE, "-a", account, "-w"]).stdin(Stdio::null()).output().map_err(|e| format!("Couldn't ask the keychain: {e}"))?;
         Ok(out.status.success().then(|| unhex(&String::from_utf8_lossy(&out.stdout))).flatten())
     }
 
-    pub fn write(key: &[u8; 32]) -> Result<(), String> {
+    pub fn write(account: &str, key: &[u8; 32]) -> Result<(), String> {
         // Given on the tool's input, not its command line, where other
         // programs could see it.
         let mut tool = neo_desktop::command("/usr/bin/security").arg("-i").stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(|e| format!("Couldn't ask the keychain: {e}"))?;
-        let line = format!("add-generic-password -U -A -s {SERVICE} -a {ACCOUNT} -l \"Apollo memory\" -w {}\n", hex(key));
+        let label = if account == ACCOUNT { "Apollo memory" } else { "Apollo memory stays unlocked" };
+        let line = format!("add-generic-password -U -A -s {SERVICE} -a {account} -l \"{label}\" -w {}\n", hex(key));
         tool.stdin.take().ok_or("no input")?.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         tool.wait().map_err(|e| e.to_string())?;
         Ok(())
     }
+
+    pub fn remove(account: &str) {
+        let _ = neo_desktop::command("/usr/bin/security").args(["delete-generic-password", "-s", SERVICE, "-a", account]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+
+    /// The system puts Touch ID and the password over everything.
+    pub fn bring_check_forward() {}
 
     pub fn authenticate(reason: &str) -> Result<(), String> {
         use block2::RcBlock;
@@ -153,27 +202,39 @@ mod imp {
 
     /// The desktop's keyring through `secret-tool`, where there is one,
     /// and a file only the user can read where there is not.
-    pub fn read() -> Result<Option<[u8; 32]>, String> {
+    pub fn read(account: &str) -> Result<Option<[u8; 32]>, String> {
         if let Some(tool) = secret_tool()
-            && let Ok(out) = neo_desktop::command(tool).args(["lookup", "service", SERVICE, "account", ACCOUNT]).stdin(Stdio::null()).output()
+            && let Ok(out) = neo_desktop::command(tool).args(["lookup", "service", SERVICE, "account", account]).stdin(Stdio::null()).output()
             && let Some(key) = unhex(&String::from_utf8_lossy(&out.stdout))
         {
             return Ok(Some(key));
         }
-        file::read()
+        file::read(account)
     }
 
-    pub fn write(key: &[u8; 32]) -> Result<(), String> {
+    pub fn write(account: &str, key: &[u8; 32]) -> Result<(), String> {
+        let label = if account == ACCOUNT { "Apollo memory" } else { "Apollo memory stays unlocked" };
         if let Some(tool) = secret_tool()
-            && let Ok(mut child) = neo_desktop::command(tool).args(["store", "--label", "Apollo memory", "service", SERVICE, "account", ACCOUNT]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+            && let Ok(mut child) = neo_desktop::command(tool).args(["store", "--label", label, "service", SERVICE, "account", account]).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
         {
             let wrote = child.stdin.take().is_some_and(|mut input| input.write_all(hex(key).as_bytes()).is_ok());
             if child.wait().is_ok_and(|s| s.success()) && wrote {
                 return Ok(());
             }
         }
-        file::write(key)
+        file::write(account, key)
     }
+
+    /// From the keyring and from the file, wherever it was put.
+    pub fn remove(account: &str) {
+        if let Some(tool) = secret_tool() {
+            let _ = neo_desktop::command(tool).args(["clear", "service", SERVICE, "account", account]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        }
+        file::remove(account);
+    }
+
+    /// polkit's agent shows its window over everything.
+    pub fn bring_check_forward() {}
 
     /// polkit asks for an administrator's password before running anything
     /// as one; asked to run nothing, that is the check on its own.
@@ -194,11 +255,13 @@ mod imp {
 mod imp {
     use super::*;
     use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability};
-    use windows::Win32::Foundation::{HLOCAL, LocalFree};
+    use windows::Win32::Foundation::{HLOCAL, HWND, LPARAM, LocalFree};
     use windows::Win32::Security::Cryptography::{CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData};
+    use windows::Win32::System::Threading::GetCurrentProcessId;
     use windows::Win32::System::WinRT::{IUserConsentVerifierInterop, RO_INIT_MULTITHREADED, RoInitialize};
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    use windows::core::{HSTRING, PCWSTR, factory};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VK_MENU, keybd_event};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, FindWindowW, GW_OWNER, GetForegroundWindow, GetWindow, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow};
+    use windows::core::{BOOL, HSTRING, PCWSTR, factory, w};
     use windows_future::IAsyncOperation;
 
     /// What a key locked by the user's login begins with in its file.
@@ -226,19 +289,19 @@ mod imp {
 
     /// The key from its file, where it is kept locked by the user's login.
     /// One left there in the open by an earlier Neo is locked when found.
-    pub fn read() -> Result<Option<[u8; 32]>, String> {
+    pub fn read(account: &str) -> Result<Option<[u8; 32]>, String> {
         // Only a key that is not there is no key. One that cannot be read
         // just now must not be taken for that: a new one would be written
         // over it, and nothing could open the memory again.
-        let text = match std::fs::read_to_string(file::path()) {
+        let text = match std::fs::read_to_string(file::path(account)) {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("The key to Apollo's memory could not be read: {e}")),
         };
-        let damaged = || format!("The key to Apollo's memory, {}, is damaged.", file::path().display());
+        let damaged = || format!("The key to Apollo's memory, {}, is damaged.", file::path(account).display());
         let Some(locked) = text.trim().strip_prefix(LOCKED) else {
             let key = unhex(&text).ok_or_else(damaged)?;
-            let _ = write(&key);
+            let _ = write(account, &key);
             return Ok(Some(key));
         };
         if locked.len() % 2 != 0 || !locked.is_ascii() {
@@ -248,9 +311,9 @@ mod imp {
         protect(&bytes, false)?.try_into().map(Some).map_err(|_| damaged())
     }
 
-    pub fn write(key: &[u8; 32]) -> Result<(), String> {
+    pub fn write(account: &str, key: &[u8; 32]) -> Result<(), String> {
         let locked: String = protect(key, true)?.iter().map(|b| format!("{b:02x}")).collect();
-        let path = file::path();
+        let path = file::path(account);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -259,8 +322,69 @@ mod imp {
         std::fs::write(&part, format!("{LOCKED}{locked}")).and_then(|()| std::fs::rename(&part, &path)).map_err(|e| e.to_string())
     }
 
+    pub fn remove(account: &str) {
+        file::remove(account);
+    }
+
+    /// Apollo's own window on screen, if it has one: a window of this
+    /// program's, shown, and owned by no other.
+    fn own_window() -> Option<HWND> {
+        unsafe extern "system" fn each(window: HWND, found: LPARAM) -> BOOL {
+            let mut pid = 0u32;
+            // SAFETY: Windows hands over a window that exists for the call,
+            // and `found` is the `Option<HWND>` below, alive until EnumWindows returns.
+            unsafe {
+                GetWindowThreadProcessId(window, Some(&mut pid));
+                if pid == GetCurrentProcessId() && IsWindowVisible(window).as_bool() && GetWindow(window, GW_OWNER).is_err() {
+                    *(found.0 as *mut Option<HWND>) = Some(window);
+                    return BOOL(0);
+                }
+            }
+            BOOL(1)
+        }
+        let mut found: Option<HWND> = None;
+        // SAFETY: the callback only writes to `found`, which outlives the call.
+        let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut found as *mut Option<HWND> as isize)) };
+        found
+    }
+
+    /// Puts `window`, another program's, in front. Windows lets only the
+    /// program in front do that, and counts a key just pressed as being
+    /// in front; Alt is pressed and let go for it, if it is not held.
+    fn to_front(window: HWND) {
+        // SAFETY: plain calls into Windows with a window it gave.
+        unsafe {
+            let alt_up = GetAsyncKeyState(i32::from(VK_MENU.0)) >= 0;
+            if alt_up {
+                keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_EXTENDEDKEY, 0);
+            }
+            let _ = SetForegroundWindow(window);
+            if alt_up {
+                keybd_event(VK_MENU.0 as u8, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP, 0);
+            }
+        }
+    }
+
+    /// Windows Hello's window, where it is up: "Windows Security".
+    fn hello_window() -> Option<HWND> {
+        // SAFETY: looked for by the name of its kind of window, which Windows only reads.
+        unsafe { FindWindowW(w!("Credential Dialog Xaml Host"), PCWSTR::null()).ok().filter(|w| !w.is_invalid()) }
+    }
+
+    pub fn bring_check_forward() {
+        if let Some(window) = hello_window() {
+            to_front(window);
+        }
+    }
+
     /// Windows Hello: a face, a finger or the PIN, asked for by Windows
-    /// itself over the window in front, which is Apollo's.
+    /// itself over Apollo's window.
+    ///
+    /// Windows puts its window over the one it is given. Given whatever
+    /// happened to be in front, as it once was, it came up behind, or only
+    /// when the camera had given up on a face: so the window given is
+    /// Apollo's own, waited for a moment if it is only just opening, and
+    /// Windows Hello's is then brought to the front.
     pub fn authenticate(reason: &str) -> Result<(), String> {
         let asked = || -> windows::core::Result<Result<(), String>> {
             // SAFETY: plain calls into Windows, on a thread it has been told of.
@@ -270,9 +394,37 @@ mod imp {
                 if UserConsentVerifier::CheckAvailabilityAsync()?.join()? != UserConsentVerifierAvailability::Available {
                     return Ok(Err("Windows Hello is not set up. Set a PIN in Windows Settings, under Accounts and Sign-in options, and Apollo can check who you are.".into()));
                 }
+                let mut owner = own_window();
+                for _ in 0..30 {
+                    if owner.is_some() {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                    owner = own_window();
+                }
+                let owner = owner.unwrap_or_else(|| GetForegroundWindow());
+                to_front(owner);
                 let interop = factory::<UserConsentVerifier, IUserConsentVerifierInterop>()?;
-                let answer: IAsyncOperation<UserConsentVerificationResult> = interop.RequestVerificationForWindowAsync(GetForegroundWindow(), &HSTRING::from(reason))?;
-                Ok(if answer.join()? == UserConsentVerificationResult::Verified { Ok(()) } else { Err("Not unlocked.".into()) })
+                let answer: IAsyncOperation<UserConsentVerificationResult> = interop.RequestVerificationForWindowAsync(owner, &HSTRING::from(reason))?;
+                // Its window takes a moment to come up; it is brought to
+                // the front as soon as it is there.
+                let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let watching = done.clone();
+                std::thread::spawn(move || {
+                    for _ in 0..50 {
+                        if watching.load(std::sync::atomic::Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Some(window) = hello_window() {
+                            to_front(window);
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
+                });
+                let verified = answer.join();
+                done.store(true, std::sync::atomic::Ordering::Relaxed);
+                Ok(if verified? == UserConsentVerificationResult::Verified { Ok(()) } else { Err("Not unlocked.".into()) })
             }
         };
         asked().unwrap_or_else(|e| Err(format!("Couldn't ask who you are: {e}")))
@@ -292,13 +444,19 @@ mod imp {
 mod imp {
     use super::*;
 
-    pub fn read() -> Result<Option<[u8; 32]>, String> {
-        file::read()
+    pub fn read(account: &str) -> Result<Option<[u8; 32]>, String> {
+        file::read(account)
     }
 
-    pub fn write(key: &[u8; 32]) -> Result<(), String> {
-        file::write(key)
+    pub fn write(account: &str, key: &[u8; 32]) -> Result<(), String> {
+        file::write(account, key)
     }
+
+    pub fn remove(account: &str) {
+        file::remove(account);
+    }
+
+    pub fn bring_check_forward() {}
 
     pub fn authenticate(_reason: &str) -> Result<(), String> {
         Err("Checking who you are is not there yet on this system.".into())
@@ -319,6 +477,14 @@ mod tests {
         let (a, b) = (fresh().unwrap(), fresh().unwrap());
         assert!(a != b && a != [0; 32]);
     }
+
+    #[test]
+    fn what_says_it_stays_unlocked_is_not_the_key_and_fits_one_key_only() {
+        let (a, b) = (fresh().unwrap(), fresh().unwrap());
+        assert_eq!(grant_for(&a), grant_for(&a), "the same for the same key");
+        assert_ne!(grant_for(&a), grant_for(&b), "another key's says nothing");
+        assert_ne!(grant_for(&a), a, "not the key itself");
+    }
 }
 
 #[cfg(test)]
@@ -331,5 +497,21 @@ mod probe {
         let first = super::database_key().unwrap();
         assert_eq!(super::database_key().unwrap(), first, "the same key every time");
         assert_ne!(first, [0; 32]);
+    }
+
+    /// By hand: notes in the keychain that the memory stays unlocked,
+    /// reads it back, and takes it away again.
+    /// `cargo test -p neo-apollo-core real_grant -- --ignored`
+    #[test]
+    #[ignore]
+    fn the_real_grant_is_kept_read_and_forgotten() {
+        let key = super::database_key().unwrap();
+        super::forget_unlocked();
+        assert!(!super::remembered_unlocked(&key));
+        super::remember_unlocked(&key).unwrap();
+        assert!(super::remembered_unlocked(&key), "kept");
+        assert!(!super::remembered_unlocked(&[7; 32]), "for this key alone");
+        super::forget_unlocked();
+        assert!(!super::remembered_unlocked(&key), "and forgotten");
     }
 }

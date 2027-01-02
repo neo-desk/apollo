@@ -76,7 +76,17 @@ const WATCH_EVERY: Duration = Duration::from_secs(60);
 const LOOK_OVER_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 const WARNINGS_KEPT: usize = 20;
 /// The choices for how long the memory stays unlocked unused, in minutes.
+/// After them comes one more, to keep it unlocked until it is locked.
 const STAY_UNLOCKED: [(u32, &str); 4] = [(5, "5 minutes"), (15, "15 minutes"), (60, "1 hour"), (0, "Until it quits")];
+
+/// What to do while the system's check is up, in the system's own words.
+const WAITING_FOR_CHECK: &str = if cfg!(windows) {
+    "Use Windows Hello in the window that has come up: your face, a finger or your PIN. If you can't see it, press Unlock again to bring it to the front."
+} else if cfg!(target_os = "macos") {
+    "Use Touch ID or type your password in the window that has come up."
+} else {
+    "Type your password in the window that has come up."
+};
 /// How wide a model's menu button is in Sources.
 const MODEL_W: f32 = 230.0;
 /// How tall the cloud is, and the graph that takes its place.
@@ -410,6 +420,47 @@ enum Reading {
 /// Asks the user to prove who they are; an error says why they did not.
 type Check = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 
+/// Keeps, reads and takes away what says that the memory stays unlocked
+/// until it is locked by hand.
+trait Grant: Send + Sync {
+    fn remember(&self, key: &[u8; 32]) -> Result<(), String>;
+    fn held(&self, key: &[u8; 32]) -> bool;
+    fn forget(&self);
+}
+
+/// In the system's keychain, beside the key: see [`key::remember_unlocked`].
+struct Keychain;
+
+impl Grant for Keychain {
+    fn remember(&self, key: &[u8; 32]) -> Result<(), String> {
+        key::remember_unlocked(key)
+    }
+    fn held(&self, key: &[u8; 32]) -> bool {
+        key::remembered_unlocked(key)
+    }
+    fn forget(&self) {
+        key::forget_unlocked();
+    }
+}
+
+/// Held in the program alone, for tests and snapshots, which must not
+/// touch the real keychain.
+#[derive(Default)]
+struct HeldHere(std::sync::Mutex<Option<[u8; 32]>>);
+
+impl Grant for HeldHere {
+    fn remember(&self, key: &[u8; 32]) -> Result<(), String> {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*key);
+        Ok(())
+    }
+    fn held(&self, key: &[u8; 32]) -> bool {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == Some(*key)
+    }
+    fn forget(&self) {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 struct Apollo {
     settings: Settings,
     /// Where settings are kept, and read again from as they change, with
@@ -438,6 +489,12 @@ struct Apollo {
     /// The memory, open for looking through. `None` while it is locked.
     store: Option<Store>,
     unlocking: bool,
+    /// What says the memory stays unlocked until it is locked by hand.
+    grant: Arc<dyn Grant>,
+    /// Set to stay unlocked until it quits, the check comes up once, when
+    /// the window is first in sight: not before it is there, when Windows
+    /// Hello came up behind everything, or late.
+    ask_when_seen: bool,
     query: String,
     /// The last search, kept so that choosing a kind need not ask the model again.
     asked: Option<(String, Vec<f32>)>,
@@ -687,6 +744,9 @@ enum Msg {
     /// How long the memory stays unlocked unused, in minutes; nothing for
     /// until Apollo quits.
     StayUnlocked(u32),
+    /// Whether the memory, once unlocked, stays so until it is locked by
+    /// hand, through Apollo quitting and starting again.
+    KeepUnlocked(bool),
     AskReset,
     CancelReset,
     /// Forget everything and read it all again with the model now chosen.
@@ -755,6 +815,8 @@ fn commands() -> Commands<Msg> {
         .with("warn", "on: bool", "Warns of the computer running short of memory or disk, or not.", |a| Ok(Msg::WarnMe(a.flag(0)?)))
         .effect(Effect::Change)
         .with("stay-unlocked", "minutes: integer", "How long the memory stays unlocked unused; 0 for until Apollo quits.", |a| Ok(Msg::StayUnlocked(Args::number(a, 0)?.max(0.0) as u32)))
+        .effect(Effect::Change)
+        .with("keep-unlocked", "on: bool", "Keeps the memory unlocked, once it has been, until it is locked by hand, through Apollo quitting and starting again.", |a| Ok(Msg::KeepUnlocked(a.flag(0)?)))
         .effect(Effect::Change)
         .event("asked", "question: text", "A question was put to the model.")
         .event("answered", "question: text, answer: text", "The model answered a question.")
@@ -955,6 +1017,8 @@ impl Apollo {
             said: 0,
             store: None,
             unlocking: false,
+            grant: if cfg!(test) { Arc::new(HeldHere::default()) } else { Arc::new(Keychain) },
+            ask_when_seen: false,
             query: String::new(),
             asked: None,
             searching: false,
@@ -1361,13 +1425,92 @@ impl Apollo {
     }
 
     fn unlock(&mut self) {
-        if self.store.is_some() || self.unlocking {
+        if self.store.is_some() {
+            return;
+        }
+        // Asked again while the check is up: it may be behind another window.
+        if self.unlocking {
+            if !cfg!(test) {
+                key::bring_check_forward();
+            }
             return;
         }
         self.unlocking = true;
+        // Kept unlocked until it is locked by hand, it opens with no check.
+        if self.settings.keep_unlocked && self.key.is_some_and(|k| self.grant.held(&k)) {
+            return self.unlocked(Ok(()), false);
+        }
         self.trouble = None;
         let check = self.check.clone();
         self.work(move |send| send(Msg::Unlocked(check("look through Apollo's memory"))));
+    }
+
+    /// What came of unlocking: of the check, or, `checked` false, of the
+    /// memory kept unlocked, which asks nothing.
+    fn unlocked(&mut self, outcome: Result<(), String>, checked: bool) {
+        self.unlocking = false;
+        match outcome {
+            Ok(()) => {
+                self.last_used = std::time::Instant::now();
+                self.open_memory();
+                // Checked, but the memory would not open: not asked for again for this question.
+                self.declined = self.store.is_none();
+                if checked && self.store.is_some() && self.settings.keep_unlocked {
+                    self.remember_unlocked();
+                }
+            }
+            Err(e) => {
+                self.trouble = Some(e);
+                self.declined = true;
+            }
+        }
+        // The check came up over everything and has gone; the answer is here.
+        if checked && self.waiting_question.is_some() {
+            self.come_forward();
+        }
+        self.ask_what_waits();
+    }
+
+    /// Notes that the memory, open now, stays so until it is locked by hand.
+    fn remember_unlocked(&mut self) {
+        if let (Some(key), true) = (self.key, self.store.is_some())
+            && let Err(e) = self.grant.remember(&key)
+        {
+            self.trouble = Some(format!("Apollo could not note that the memory stays unlocked: {e}"));
+        }
+    }
+
+    /// How the memory is at the start. Kept unlocked until it is locked by
+    /// hand, it opens now, with nothing asked. Set to stay unlocked until
+    /// it quits, it asks who is there once, when the window is first in
+    /// sight, and not again each time something is asked of it.
+    fn begin_unlocked(&mut self) {
+        if self.settings.keep_unlocked && self.key.is_some_and(|k| self.grant.held(&k)) {
+            self.unlock();
+        } else if self.settings.stay_unlocked == 0 {
+            self.ask_when_seen = true;
+            self.seen();
+        }
+    }
+
+    /// The check waiting for the window, asked for once it is in sight.
+    fn seen(&mut self) {
+        if self.ask_when_seen && (self.store.is_some() || self.unlocking) {
+            self.ask_when_seen = false;
+        }
+        if self.ask_when_seen && self.in_sight {
+            self.ask_when_seen = false;
+            self.unlock();
+        }
+    }
+
+    /// Locked from the menu or the icon: kept unlocked until then, it is
+    /// asked for again the next time, whether Apollo has quit or not.
+    fn lock_by_hand(&mut self) {
+        if self.settings.keep_unlocked {
+            self.grant.forget();
+        }
+        self.lock();
     }
 
     fn open_memory(&mut self) {
@@ -1821,7 +1964,7 @@ impl Apollo {
                 .push(if self.tray.is_some() { MenuEntry::new("Close Window", Msg::Hide).shortcut(Shortcut::command("w")) } else { MenuEntry::new("Quit Apollo", Msg::Quit) }),
             Menu::new("View").push(MenuEntry::new("Ask", Msg::Page(Page::Ask)).shortcut(Shortcut::command("1"))).push(MenuEntry::new("Memory", Msg::Page(Page::Memory)).shortcut(Shortcut::command("2"))).push(MenuEntry::new("Sources", Msg::Page(Page::Sources)).shortcut(Shortcut::command("3"))).push(MenuEntry::new("Activity", Msg::Page(Page::Activity)).shortcut(Shortcut::command("4"))).push(MenuEntry::new("Agents", Msg::Page(Page::Agents)).shortcut(Shortcut::command("5"))),
             Menu::new("Memory")
-                .push(MenuEntry::new("Unlock…", Msg::Unlock).enabled(self.store.is_none() && !self.unlocking))
+                .push(MenuEntry::new("Unlock…", Msg::Unlock).enabled(self.store.is_none()))
                 .push(MenuEntry::new("Lock", Msg::Lock).shortcut(Shortcut::command("l")).enabled(self.store.is_some()))
                 .separator()
                 .push(MenuEntry::new("Search with the Picture on the Clipboard", Msg::PastePicture).shortcut(Shortcut::command("v").shift()).enabled(self.store.is_some() && !self.searching))
@@ -1847,11 +1990,7 @@ impl Apollo {
         if self.proxy.is_some() {
             self.keep_watch();
             keep_at_startup(self.settings.background);
-            // Set to stay unlocked until it quits, it asks who is there once,
-            // now, and not again each time something is asked of it.
-            if self.settings.stay_unlocked == 0 {
-                self.unlock();
-            }
+            self.begin_unlocked();
         }
         // Questions from the search bar, and from an Apollo started with one
         // while this is running.
@@ -1895,6 +2034,7 @@ impl Apollo {
 
     fn update(&mut self, m: Msg) {
         self.apply(m);
+        self.seen();
         // A restart, from NeoToolbox, the settings or after an update,
         // waits for what it would cut short or lose.
         neo_desktop::update::hold_restart(self.restart_hold().as_deref());
@@ -2095,27 +2235,8 @@ impl Apollo {
             }
 
             Msg::Unlock => self.unlock(),
-            Msg::Unlocked(outcome) => {
-                self.unlocking = false;
-                match outcome {
-                    Ok(()) => {
-                        self.last_used = std::time::Instant::now();
-                        self.open_memory();
-                        // Checked, but the memory would not open: not asked for again for this question.
-                        self.declined = self.store.is_none();
-                    }
-                    Err(e) => {
-                        self.trouble = Some(e);
-                        self.declined = true;
-                    }
-                }
-                // The check came up over everything and has gone; the answer is here.
-                if self.waiting_question.is_some() {
-                    self.come_forward();
-                }
-                self.ask_what_waits();
-            }
-            Msg::Lock => self.lock(),
+            Msg::Unlocked(outcome) => self.unlocked(outcome, true),
+            Msg::Lock => self.lock_by_hand(),
             Msg::ListPage(page) => {
                 if page != self.list_page {
                     self.list_page = page;
@@ -2324,7 +2445,7 @@ impl Apollo {
             Msg::Read => self.read(),
             Msg::Tray(action) => match action {
                 TrayAction::Open => self.come_forward(),
-                TrayAction::Lock => self.lock(),
+                TrayAction::Lock => self.lock_by_hand(),
                 TrayAction::Read => self.read(),
                 TrayAction::Quit => self.quit = true,
             },
@@ -2350,6 +2471,22 @@ impl Apollo {
             }
             Msg::StayUnlocked(minutes) => {
                 self.settings.stay_unlocked = minutes;
+                if self.settings.keep_unlocked {
+                    self.settings.keep_unlocked = false;
+                    self.grant.forget();
+                }
+                self.last_used = std::time::Instant::now();
+                self.save_settings();
+            }
+            Msg::KeepUnlocked(on) => {
+                self.settings.keep_unlocked = on;
+                if on {
+                    // Nothing locks it by time; open now, it is noted as staying open.
+                    self.settings.stay_unlocked = 0;
+                    self.remember_unlocked();
+                } else {
+                    self.grant.forget();
+                }
                 self.last_used = std::time::Instant::now();
                 self.save_settings();
             }
@@ -2658,7 +2795,7 @@ impl Apollo {
             welcome = welcome.push(row().spacing(6.0).push(suggest("What videos do I have from this month?")).push(suggest("Which screenshots show code?")));
             welcome = welcome.push(row().spacing(6.0).push(suggest("Remember that the spare key is with Sam")).push(suggest("What did I ask you last time?")));
             if self.store.is_none() {
-                welcome = welcome.push(Space::new(0.0, 6.0)).push(Button::new(row().spacing(8.0).align(Align::Center).push(icon(icons::LOCK_OPEN).size(14.0)).push(text("Unlock Memory…"))).on_press_maybe((!self.unlocking).then_some(Msg::Unlock)));
+                welcome = welcome.push(Space::new(0.0, 6.0)).push(Button::new(row().spacing(8.0).align(Align::Center).push(icon(icons::LOCK_OPEN).size(14.0)).push(text("Unlock Memory…"))).on_press(Msg::Unlock));
             }
             page = page.push(container(welcome).width(Length::Fill).height(Length::Fill).center());
         } else {
@@ -2714,9 +2851,9 @@ impl Apollo {
 
     fn memory_page(&self) -> Element<Msg> {
         if self.store.is_none() {
-            let (glyph, title, body) = if self.unlocking { (icons::FINGERPRINT, "Waiting for you", "Use Touch ID or type your password in the window that has come up.") } else { (icons::LOCK, "Apollo's memory is locked", "What Apollo remembers of your pictures, videos, documents and conversations is kept encrypted. Looking through it takes your login.") };
+            let (glyph, title, body) = if self.unlocking { (icons::FINGERPRINT, "Waiting for you", WAITING_FOR_CHECK) } else { (icons::LOCK, "Apollo's memory is locked", "What Apollo remembers of your pictures, videos, documents and conversations is kept encrypted. Looking through it takes your login.") };
             let mut lock = column().spacing(8.0).align(Align::Center).push(icon(glyph).size(40.0).tone(Tone::Accent)).push(text(title).role(TextRole::Heading)).push(container(text(body).tone(Tone::Muted).align(Align::Center).width(Length::Fill)).max_width(440.0)).push(Space::new(0.0, 8.0));
-            lock = lock.push(Button::new(row().spacing(8.0).align(Align::Center).push(icon(icons::LOCK_OPEN).size(15.0)).push(text("Unlock…"))).kind(ButtonKind::Accent).on_press_maybe((!self.unlocking).then_some(Msg::Unlock)));
+            lock = lock.push(Button::new(row().spacing(8.0).align(Align::Center).push(icon(icons::LOCK_OPEN).size(15.0)).push(text("Unlock…"))).kind(ButtonKind::Accent).on_press(Msg::Unlock));
             if let Some(why) = &self.trouble {
                 lock = lock.push(Space::new(0.0, 6.0)).push(notice(Tone::Bad, why.clone()));
             }
@@ -2902,7 +3039,7 @@ impl Apollo {
                 page = page.push(row().spacing(12.0).align(Align::Center).width(Length::Fill).push(text(format!("To look at the rest now rather than as they are asked after, turn on Look at everything up front.{all}")).role(TextRole::Caption).tone(Tone::Muted).width(Length::Fill)).push(Button::new(text("Look at Everything")).on_press(Msg::LookAhead(true))));
             }
         } else {
-            page = page.push(row().spacing(12.0).align(Align::Center).width(Length::Fill).push(text("How much has been taken in is part of the memory, and shown once it is unlocked.").tone(Tone::Muted).width(Length::Fill)).push(Button::new(text("Unlock…")).on_press_maybe((!self.unlocking).then_some(Msg::Unlock))));
+            page = page.push(row().spacing(12.0).align(Align::Center).width(Length::Fill).push(text("How much has been taken in is part of the memory, and shown once it is unlocked.").tone(Tone::Muted).width(Length::Fill)).push(Button::new(text("Unlock…")).on_press(Msg::Unlock)));
         }
         if let Some(hearing) = self.hearing_notice() {
             page = page.push(hearing);
@@ -3018,7 +3155,8 @@ impl Apollo {
         }
         page = page.push(row().push(Button::new(row().spacing(8.0).align(Align::Center).push(icon(icons::PLUS).size(14.0)).push(text("Add Folder…"))).on_press(Msg::AddFolder)));
 
-        let unlocked_for = segmented(STAY_UNLOCKED.iter().map(|(_, label)| *label), STAY_UNLOCKED.iter().position(|(m, _)| *m == self.settings.stay_unlocked), |i| Msg::StayUnlocked(STAY_UNLOCKED[i.min(3)].0));
+        let chosen = if self.settings.keep_unlocked { Some(STAY_UNLOCKED.len()) } else { STAY_UNLOCKED.iter().position(|(m, _)| *m == self.settings.stay_unlocked) };
+        let unlocked_for = segmented(STAY_UNLOCKED.iter().map(|(_, label)| *label).chain(std::iter::once("Until I lock it")), chosen, |i| STAY_UNLOCKED.get(i).map_or(Msg::KeepUnlocked(true), |(m, _)| Msg::StayUnlocked(*m)));
         page = page
             .push(section("Ready when asked"))
             .push(setting(
@@ -3026,7 +3164,7 @@ impl Apollo {
                 &format!("Closing the window leaves Apollo running out of sight, with the model that answers kept in memory (about a gigabyte), so a question from the search bar ({}) is answered at once. It starts at login the same way. Quit Apollo, in the menu of its icon in the {}, ends it.", if cfg!(target_os = "macos") { "⌘⇧A" } else { "Ctrl+Shift+A" }, if cfg!(target_os = "macos") { "menu bar" } else { "system tray" }),
                 toggle(self.settings.background, Msg::Background),
             ))
-            .push(setting("Keep the memory unlocked for", "Unlocked once, the memory stays so while questions keep coming, and locks again when it has gone unused this long. A question asked while it is locked brings up the login check first. Until it quits, Apollo asks once, when it starts.", unlocked_for));
+            .push(setting("Keep the memory unlocked for", "Unlocked once, the memory stays so while questions keep coming, and locks again when it has gone unused this long. Until it quits, Apollo asks once, when its window first opens. Until I lock it, Apollo asks once and stays unlocked even when it quits and starts again, until you lock it from the Memory menu or its icon.", unlocked_for));
         page = page.push(section("Warnings")).push(setting(
             "Warn me",
             "While it is open Apollo keeps an eye on the computer and says, through NeoShell, when memory or the disk is running out and what is using it, and when something stands open: a disk that is not encrypted, a firewall that is off, a model server the whole network can use, a key or a token lying in a file it reads. It looks and tells; it changes nothing.",
@@ -3386,6 +3524,7 @@ fn sample(name: &str, filed: bool) -> (Apollo, PathBuf) {
     }
     drop(store);
     let mut app = Apollo::with(model, dir.join("memory.db"), Some(key), Arc::new(|_| Ok(())));
+    app.grant = Arc::new(HeldHere::default());
     app.drafts = app.chosen();
     // Shown in snapshots only: a test that reads must not read the real ones.
     if filed {
@@ -3397,7 +3536,7 @@ fn sample(name: &str, filed: bool) -> (Apollo, PathBuf) {
 fn snapshots(dir: PathBuf) {
     std::fs::create_dir_all(&dir).expect("create snapshot dir");
     type Shot<'a> = (&'a str, neo_desktop::SchemePref, &'a dyn Fn(&mut Apollo));
-    let shots: [Shot; 8] = [
+    let shots: [Shot; 11] = [
         ("apollo-ask", neo_desktop::SchemePref::Light, &|a| {
             a.update(Msg::Unlock);
             a.update(Msg::Suggest("Which photos show a dog on the beach?".into()));
@@ -3435,6 +3574,18 @@ fn snapshots(dir: PathBuf) {
             (a.reading, a.working) = (true, Some((home.join("Pictures/Trips/IMG_2110.jpg"), std::time::Instant::now(), true)));
             a.progress = Progress { done: 46, total: 170, looking: true, read: 12, listed: 124, ..Progress::default() };
         }),
+        // The check is up: Unlock can still be pressed, to bring it forward.
+        ("apollo-waiting", neo_desktop::SchemePref::Dark, &|a| a.unlocking = true),
+        ("apollo-waiting-memory", neo_desktop::SchemePref::Dark, &|a| {
+            a.update(Msg::Page(Page::Memory));
+            a.unlocking = true;
+        }),
+        ("apollo-keep-unlocked", neo_desktop::SchemePref::Dark, &|a| {
+            // With no folders, the setting is in sight without scrolling.
+            a.settings.folders.clear();
+            a.update(Msg::Page(Page::Sources));
+            a.update(Msg::KeepUnlocked(true));
+        }),
         ("apollo-models", neo_desktop::SchemePref::Dark, &|a| {
             a.update(Msg::Page(Page::Sources));
             let can = |name: &str, what: &[&str], away: bool| (name.to_owned(), what.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>(), away);
@@ -3455,7 +3606,9 @@ fn snapshots(dir: PathBuf) {
             let rgba = (0..w * h).flat_map(|i| [(40 + n as u32 * 53 + i % w) as u8, (90 + i / w * 2) as u8, (200 - n as u32 * 37 % 160) as u8, 255]).collect();
             app.thumbs.insert(path, Some(Image::new(w, h, rgba)));
         }
-        let mut h = neo::testing::reactive(NeoApollo { desktop, apollo: app }, Size::new(1080.0, 720.0)).expect("GPU");
+        // The settings further down the page are shown in a taller window.
+        let tall = if name == "apollo-keep-unlocked" { 1040.0 } else { 720.0 };
+        let mut h = neo::testing::reactive(NeoApollo { desktop, apollo: app }, Size::new(1080.0, tall)).expect("GPU");
         let path = dir.join(format!("{name}.png"));
         h.save_png(&path, 1.0).expect("write png");
         println!("wrote {}", path.display());
@@ -3892,6 +4045,100 @@ mod tests {
         assert_eq!((a.talk.len(), a.waiting_question.as_deref()), (6, Some("Second")));
         a.update(Msg::Answered(Ok(Answer { text: "Done.".into(), recalled: vec![], listed: vec![] })));
         assert_eq!((a.talk.len(), a.talk[6].text.as_str(), a.talk[5].text.as_str(), a.waiting_question.clone()), (8, "Second", "Done.", None));
+    }
+
+    #[test]
+    fn kept_unlocked_it_opens_again_with_no_check_until_it_is_locked() {
+        let (mut a, scratch) = app("keep");
+        a.settings_file = Some(scratch.0.join("settings"));
+        static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        a.check = Arc::new(|_| {
+            CHECKS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        let key = a.key.unwrap();
+        // Chosen while locked, nothing is noted until it has been unlocked.
+        a.update(Msg::StayUnlocked(15));
+        a.update(Msg::KeepUnlocked(true));
+        assert!(a.settings.keep_unlocked && a.settings.stay_unlocked == 0 && !a.grant.held(&key));
+        assert!(Settings::load_from(&scratch.0.join("settings")).keep_unlocked, "and it is kept");
+        a.update(Msg::Unlock);
+        assert!(a.store.is_some() && a.grant.held(&key));
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 1);
+        // Time does not lock it.
+        a.last_used = std::time::Instant::now().checked_sub(Duration::from_secs(3 * 3600)).unwrap();
+        a.update(Msg::Tick);
+        assert!(a.store.is_some());
+
+        // Quit and started again, out of sight at login: open at once, nothing asked.
+        let grant = a.grant.clone();
+        drop(a);
+        let (mut b, _scratch) = app("keep-again");
+        (b.grant, b.check, b.in_sight) = (grant, Arc::new(|_: &str| -> Result<(), String> { panic!("kept unlocked, nothing is asked") }), false);
+        b.settings.keep_unlocked = true;
+        b.begin_unlocked();
+        assert!(b.store.is_some() && !b.unlocking);
+        // A question is answered from it, with no check either.
+        b.update(Msg::Ask("Which photos show a dog on the beach?".into()));
+        assert!(!b.talk[1].recalled.is_empty() || !b.talk[1].listed.is_empty(), "answered from the memory");
+
+        // Locked by hand, it forgets; the next start asks once more, when the window is seen.
+        b.update(Msg::Lock);
+        assert!(b.store.is_none() && !b.grant.held(&key));
+        b.check = Arc::new(|_| {
+            CHECKS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        b.update(Msg::Hide);
+        b.begin_unlocked();
+        assert_eq!((CHECKS.load(Ordering::Relaxed), b.store.is_some()), (1, false), "not while out of sight");
+        b.update(Msg::Show);
+        assert_eq!((CHECKS.load(Ordering::Relaxed), b.store.is_some(), b.grant.held(&key)), (2, true, true));
+        // From the icon too.
+        b.update(Msg::Tray(TrayAction::Lock));
+        assert!(b.store.is_none() && !b.grant.held(&key));
+        // Another choice forgets it as well.
+        b.update(Msg::Unlock);
+        assert!(b.grant.held(&key));
+        b.update(Msg::StayUnlocked(60));
+        assert!(!b.settings.keep_unlocked && !b.grant.held(&key) && b.store.is_some());
+        // Another key's note says nothing.
+        b.grant.remember(&[1; 32]).unwrap();
+        b.settings.keep_unlocked = true;
+        b.lock();
+        b.check = Arc::new(|_| Err("Not unlocked.".into()));
+        b.update(Msg::Unlock);
+        assert!(b.store.is_none());
+    }
+
+    #[test]
+    fn until_it_quits_asks_once_the_window_is_in_sight_and_unlock_can_be_pressed_again() {
+        let (mut a, _scratch) = app("seen");
+        static CHECKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        a.check = Arc::new(|_| {
+            CHECKS.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        // Started at login, out of sight: Windows Hello would come up over nothing.
+        assert_eq!(a.settings.stay_unlocked, 0);
+        a.in_sight = false;
+        a.begin_unlocked();
+        assert_eq!((CHECKS.load(Ordering::Relaxed), a.store.is_some()), (0, false));
+        a.update(Msg::Page(Page::Memory));
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 0);
+        // Shown from its icon: asked now, once.
+        a.update(Msg::Tray(TrayAction::Open));
+        assert_eq!((CHECKS.load(Ordering::Relaxed), a.store.is_some()), (1, true));
+        a.update(Msg::Hide);
+        a.update(Msg::Show);
+        assert_eq!(CHECKS.load(Ordering::Relaxed), 1, "and not again");
+        // While the check is up, Unlock is not greyed out: pressed, it only
+        // brings the check forward, and asks nothing twice.
+        a.lock();
+        a.unlocking = true;
+        a.update(Msg::Unlock);
+        assert_eq!((CHECKS.load(Ordering::Relaxed), a.unlocking), (1, true));
+        assert!(a.menus().iter().flat_map(|m| m.entries.iter()).any(|e| e.label == "Unlock…" && e.message.is_some()), "in the menu too");
     }
 
     #[test]
