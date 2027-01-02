@@ -1,0 +1,80 @@
+# Tries the Unlock fixes on GitHub's Windows and Mac machines: the tests,
+# the keychain note for real, the app's pictures, and the app started for
+# real with a picture of the screen. Only on this branch, never merged.
+name: Unlock trial
+on:
+  push:
+    branches: [claude/apollo-unlock-trial]
+permissions:
+  contents: write
+env:
+  CARGO_TERM_COLOR: never
+jobs:
+  trial:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - shell: bash
+        run: rustup update stable --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - name: OpenSSL (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          vcpkg install openssl:x64-windows-static-md
+          "OPENSSL_DIR=$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows-static-md" >> $env:GITHUB_ENV
+          "OPENSSL_NO_VENDOR=1" >> $env:GITHUB_ENV
+          "RUSTFLAGS=-C link-arg=crypt32.lib -C link-arg=ws2_32.lib -C link-arg=advapi32.lib -C link-arg=user32.lib" >> $env:GITHUB_ENV
+      - name: Tests
+        shell: bash
+        run: |
+          mkdir -p out
+          cargo test --workspace --no-fail-fast 2>&1 | tee out/tests.log; exit ${PIPESTATUS[0]}
+      - name: The keychain note, for real
+        if: always()
+        shell: bash
+        run: cargo test -p neo-apollo-core key::probe -- --ignored --test-threads=1 2>&1 | tee out/keychain.log
+      - name: Pictures
+        if: always()
+        shell: bash
+        run: cargo run -- --snapshot out/shots 2>&1 | tail -20
+      - name: Started for real (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $p = Start-Process -FilePath target\debug\neo-apollo.exe -PassThru
+          Start-Sleep -Seconds 25
+          Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+          $b = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+          $g = [System.Drawing.Graphics]::FromImage($bmp)
+          $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("out\live-windows.png")
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+      - name: Started for real (Mac)
+        if: always() && runner.os == 'macOS'
+        shell: bash
+        run: |
+          target/debug/neo-apollo > out/live.log 2>&1 &
+          sleep 25
+          screencapture -x out/live-mac.png || true
+          kill %1 || true
+      - name: Keep what came of it
+        if: always()
+        shell: bash
+        run: |
+          branch="claude/apollo-unlock-shots-${{ runner.os }}"
+          cp -r out /tmp/out
+          git config user.name "github-actions"; git config user.email "github-actions@users.noreply.github.com"
+          git checkout --orphan "$branch"
+          git rm -rq --cached . || true
+          rm -rf -- * .github .cargo 2>/dev/null || true
+          cp -r /tmp/out/. .
+          git add -A .
+          git commit -qm "Unlock trial on ${{ runner.os }}"
+          git push -qf origin "HEAD:refs/heads/$branch"
