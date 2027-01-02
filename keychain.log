@@ -1,0 +1,55 @@
+warning: unused workspace dependency `armature`
+  --> Cargo.toml:54:1
+   |
+54 | armature = { git = "https://github.com/mcdearman/armature", rev = "5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b" }
+   | ^^^^^^^^
+   |
+   = note: `cargo::unused_workspace_dependencies` is set to `warn` by default
+help: consider removing the workspace dependency `armature`
+warning: unused workspace dependency `armature-render`
+  --> Cargo.toml:53:1
+   |
+53 | armature-render = { git = "https://github.com/mcdearman/armature", rev = "5b5d5ddea4a24aaa680a7d40f41d91f6858bd95b" }
+   | ^^^^^^^^^^^^^^^
+   |
+help: consider removing the workspace dependency `armature-render`
+warning: unused workspace dependency `neo-term`
+  --> Cargo.toml:50:1
+   |
+50 | neo-term = { git = "https://github.com/neo-desk/toolkit", rev = "2a8a9e8882bb12a7c87607c21c3a243da27c2f95" }
+   | ^^^^^^^^
+   |
+help: consider removing the workspace dependency `neo-term`
+warning: workspace (manifest) generated 3 warnings
+   Compiling thiserror v2.0.21
+   Compiling windows-sys v0.61.2
+   Compiling windows-sys v0.60.2
+   Compiling naga-types v30.0.1
+   Compiling gpu-allocator v0.28.0
+   Compiling wgpu-types v30.0.1
+   Compiling naga v30.0.1
+   Compiling arboard v3.6.1
+   Compiling window-vibrancy v0.8.1
+   Compiling interprocess v2.4.11
+   Compiling wgpu-naga-bridge v30.0.1
+   Compiling wgpu-hal v30.0.1
+   Compiling wgpu-core-deps-windows-linux-android v30.0.1
+   Compiling wgpu-core v30.0.1
+   Compiling wgpu v30.0.1
+   Compiling glyphon v0.12.0
+   Compiling armature-render v0.1.0 (https://github.com/mcdearman/armature?rev=720edff295863653667e0eab42b624fd60949c97#720edff2)
+   Compiling armature v0.1.0 (https://github.com/mcdearman/armature?rev=720edff295863653667e0eab42b624fd60949c97#720edff2)
+   Compiling neo-theme v0.1.9 (https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e88)
+   Compiling neo v0.1.9 (https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e88)
+   Compiling neo-desktop v0.1.9 (https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e88)
+   Compiling neo-index v0.1.9 (https://github.com/neo-desk/toolkit?rev=2a8a9e8882bb12a7c87607c21c3a243da27c2f95#2a8a9e88)
+   Compiling neo-apollo-core v0.1.5 (D:\a\apollo\apollo\crates\neo-apollo-core)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 53.23s
+     Running unittests src\lib.rs (target\debug\build\neo-apollo-core/071d06d6e49cf90f\out\neo_apollo_core-071d06d6e49cf90f.exe)
+
+running 2 tests
+test key::probe::the_real_grant_is_kept_read_and_forgotten ... ok
+test key::probe::the_real_key_is_kept_and_read_back ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 72 filtered out; finished in 0.01s
+
